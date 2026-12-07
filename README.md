@@ -6,7 +6,9 @@ NU40 보드 두 대와 6축 IMU 두 대를 위한 양손형 모션 대시보드�
 ## 폴더 구성
 
 - `andrew/andrew.ino`: 좌우 보드 공용 펌웨어
-- `app.py`: 시리얼 수신, 센서 보정, 자세 계산, WebSocket 서버
+- `app.py`: FastAPI 라우트와 서버 진입점
+- `solve_toy/`: 핵심 로직 모듈 (`protocol` 패킷 파싱, `motion_filter` 자세 필터, `hub` WebSocket 배포, `serial_manager` 시리얼 연결)
+- `tests/`: pytest 테스트 (`python -m pip install pytest` 후 `python -m pytest`)
 - `static`: 메인 대시보드
 - `_lightsaber`: IMU 광선검 에셋
 - `_tennis_racket`: IMU 테니스 라켓 에셋
