@@ -1,5 +1,5 @@
-import * as THREE from "./vendor/v01851/three.module.min.js";
-import { handleBridgeEvent, onYawRecenter } from "/static/mode-overlay.js";
+import * as THREE from "/static/vendor/v01851/three.module.min.js";
+import { handleBridgeEvent, onActiveHandPacket, onYawRecenter } from "/static/mode-overlay.js";
 
 const canvas = document.querySelector("#viewport");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
@@ -98,6 +98,7 @@ window.dispatchEvent(new CustomEvent("fishing-rod-ready", { detail: window.fishi
 
 let lastEuler = { roll: 0, pitch: 0, yaw: 0 };
 onYawRecenter(() => { if (sensorActive) { lastEuler = { ...lastEuler, yaw: 0 }; setEuler(lastEuler, true); } });
+onActiveHandPacket(packet => { if (packet?.orientation) { lastEuler = { ...packet.orientation }; setEuler(packet.orientation, true); } });
 
 function connectMotionBridge() {
   const protocol = location.protocol === "https:" ? "wss" : "ws"; const socket = new WebSocket(`${protocol}://${location.host}/ws`);

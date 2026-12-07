@@ -1,4 +1,4 @@
-"""Serial port connections managed from the dashboard."""
+"""Serial port connections managed from the dashboard (with auto-reconnect)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,12 @@ from serial.tools import list_ports
 from .hub import SensorHub
 from .protocol import parse_sensor_line
 
+ACTIVE_STATES = {"connecting", "connected", "reconnecting"}
+EVENT_TYPES = {"calibration", "recenter", "status", "error", "event"}
+
 
 class SerialManager:
-    """Manage ports explicitly selected from the dashboard."""
+    """Manage ports explicitly selected from the dashboard, auto-recovering mid-session drops."""
 
     def __init__(self, hub: SensorHub) -> None:
         self._hub = hub
@@ -30,11 +33,12 @@ class SerialManager:
                     "status": item["status"],
                     "baudrate": item["baudrate"],
                     "error": item.get("error"),
+                    "retries": item.get("retries", 0),
                 }
                 for port, item in self._connections.items()
             }
 
-    def connect(self, port: str, baudrate: int, loop: asyncio.AbstractEventLoop) -> None:
+    def connect(self, port: str, baudrate: int, loop: asyncio.AbstractEventLoop) -> str:
         normalized = port.strip().upper()
         available = {item.device.upper(): item.device for item in list_ports.comports()}
         if normalized not in available:
@@ -42,13 +46,14 @@ class SerialManager:
         actual_port = available[normalized]
         with self._lock:
             current = self._connections.get(actual_port)
-            if current and current["status"] in {"connecting", "connected"}:
+            if current and current["status"] in ACTIVE_STATES:
                 raise ValueError(f"{actual_port}는 이미 연결되어 있습니다.")
             stop_event = threading.Event()
             item = {
                 "status": "connecting",
                 "baudrate": baudrate,
                 "error": None,
+                "retries": 0,
                 "stop": stop_event,
                 "device": None,
             }
@@ -58,15 +63,43 @@ class SerialManager:
             args=(actual_port, baudrate, loop, stop_event),
             daemon=True,
         ).start()
+        return actual_port
+
+    def connect_ports(
+        self, ports: list[str], baudrate: int, loop: asyncio.AbstractEventLoop
+    ) -> dict[str, list[str]]:
+        """Connect multiple candidate ports at once, skipping already-active ones."""
+        connected: list[str] = []
+        skipped: list[str] = []
+        for port in ports:
+            normalized = port.strip().upper()
+            with self._lock:
+                already = any(
+                    name.upper() == normalized and item["status"] in ACTIVE_STATES
+                    for name, item in self._connections.items()
+                )
+            if already:
+                skipped.append(port)
+                continue
+            try:
+                connected.append(self.connect(port, baudrate, loop))
+            except ValueError:
+                skipped.append(port)
+        return {"connecting": connected, "skipped": skipped}
 
     def disconnect(self, port: str) -> None:
+        normalized = port.strip().upper()
         with self._lock:
-            item = self._connections.get(port)
+            match = next((name for name in self._connections if name.upper() == normalized), None)
+            item = self._connections.get(match) if match else None
             if not item:
                 raise ValueError(f"{port}는 연결되어 있지 않습니다.")
+            was_terminal = item["status"] == "error"
             item["status"] = "disconnecting"
             item["stop"].set()
             device = item.get("device")
+            if was_terminal and match:
+                self._connections.pop(match, None)
         if device and device.is_open:
             try:
                 device.close()
@@ -87,6 +120,25 @@ class SerialManager:
             except (SerialException, OSError) as exc:
                 raise ValueError(f"{port} 명령 전송 실패: {exc}") from exc
 
+    def broadcast_command(self, command: str) -> list[str]:
+        """Send a command to every currently connected serial port (e.g., EASTER=ON)."""
+        sent: list[str] = []
+        payload = (command + "\n").encode("ascii")
+        with self._lock:
+            targets = [
+                (port, item["device"])
+                for port, item in self._connections.items()
+                if item["status"] == "connected" and item.get("device") is not None
+            ]
+        for port, device in targets:
+            try:
+                device.write(payload)
+                device.flush()
+                sent.append(port)
+            except (SerialException, OSError):
+                continue
+        return sent
+
     def _worker(
         self,
         port: str,
@@ -94,62 +146,93 @@ class SerialManager:
         loop: asyncio.AbstractEventLoop,
         stop_event: threading.Event,
     ) -> None:
-        device: serial.Serial | None = None
+        ever_connected = False
+        retries = 0
         try:
-            print(f"[serial] 수동 연결 시도: {port} @ {baudrate}")
-            device = serial.Serial(port, baudrate, timeout=0.25)
-            device.reset_input_buffer()
-            with self._lock:
-                item = self._connections.get(port)
-                if not item or item["stop"] is not stop_event:
-                    device.close()
-                    return
-                item["device"] = device
-                item["status"] = "connected"
-                item["error"] = None
-            print(f"[serial] 연결됨: {port}")
-
             while not stop_event.is_set():
-                raw = device.readline()
-                if not raw:
-                    continue
-                text = raw.decode("utf-8", errors="replace").strip()
-                if text.startswith("{"):
-                    try:
-                        decoded = json.loads(text)
-                    except json.JSONDecodeError:
-                        decoded = None
-                    if isinstance(decoded, dict) and decoded.get("type") in {
-                        "calibration",
-                        "recenter",
-                        "status",
-                        "error",
-                        "event",
-                    }:
-                        asyncio.run_coroutine_threadsafe(
-                            self._hub.broadcast_event(decoded, f"serial:{port}"), loop
-                        )
-                        continue
+                device: serial.Serial | None = None
                 try:
-                    packet = parse_sensor_line(text)
-                except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-                    self._hub.bad_lines += 1
-                    continue
-                asyncio.run_coroutine_threadsafe(self._hub.publish(packet, f"serial:{port}"), loop)
-        except (SerialException, OSError) as exc:
-            if not stop_event.is_set():
-                with self._lock:
-                    item = self._connections.get(port)
-                    if item and item["stop"] is stop_event:
-                        item["status"] = "error"
-                        item["error"] = str(exc)
-                print(f"[serial] {port} 연결 오류: {exc}")
+                    print(f"[serial] 연결 시도: {port} @ {baudrate}")
+                    device = serial.Serial(port, baudrate, timeout=0.25)
+                    device.reset_input_buffer()
+                    with self._lock:
+                        item = self._connections.get(port)
+                        if not item or item["stop"] is not stop_event:
+                            device.close()
+                            return
+                        item["device"] = device
+                        item["status"] = "connected"
+                        item["error"] = None
+                        item["retries"] = 0
+                    was_reconnect = ever_connected and retries > 0
+                    ever_connected = True
+                    retries = 0
+                    print(f"[serial] 연결됨: {port}")
+                    if was_reconnect:
+                        asyncio.run_coroutine_threadsafe(
+                            self._hub.broadcast_event(
+                                {"type": "serial_state", "port": port, "status": "reconnected"},
+                                f"serial:{port}",
+                            ),
+                            loop,
+                        )
+
+                    while not stop_event.is_set():
+                        raw = device.readline()
+                        if not raw:
+                            continue
+                        text = raw.decode("utf-8", errors="replace").strip()
+                        if text.startswith("{"):
+                            try:
+                                decoded = json.loads(text)
+                            except json.JSONDecodeError:
+                                decoded = None
+                            if isinstance(decoded, dict) and decoded.get("type") in EVENT_TYPES:
+                                asyncio.run_coroutine_threadsafe(
+                                    self._hub.broadcast_event(decoded, f"serial:{port}"), loop
+                                )
+                                continue
+                        try:
+                            packet = parse_sensor_line(text)
+                        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                            self._hub.bad_lines += 1
+                            continue
+                        asyncio.run_coroutine_threadsafe(
+                            self._hub.publish(packet, f"serial:{port}"), loop
+                        )
+                except (SerialException, OSError) as exc:
+                    if stop_event.is_set():
+                        break
+                    if not ever_connected:
+                        with self._lock:
+                            item = self._connections.get(port)
+                            if item and item["stop"] is stop_event:
+                                item["status"] = "error"
+                                item["error"] = str(exc)
+                        print(f"[serial] {port} 초기 연결 오류: {exc}")
+                        break
+                    retries += 1
+                    with self._lock:
+                        item = self._connections.get(port)
+                        if item and item["stop"] is stop_event:
+                            item["device"] = None
+                            item["status"] = "reconnecting"
+                            item["error"] = str(exc)
+                            item["retries"] = retries
+                    print(f"[serial] {port} 연결 끊김 · 재연결 대기 ({retries}회): {exc}")
+                    stop_event.wait(min(2.5, 0.6 + retries * 0.3))
+                finally:
+                    if device and device.is_open:
+                        try:
+                            device.close()
+                        except SerialException:
+                            pass
+                    with self._lock:
+                        item = self._connections.get(port)
+                        if item and item["stop"] is stop_event:
+                            item["device"] = None
         finally:
-            if device and device.is_open:
-                device.close()
             with self._lock:
                 item = self._connections.get(port)
                 if item and item["stop"] is stop_event and stop_event.is_set():
                     self._connections.pop(port, None)
-                elif item and item["stop"] is stop_event:
-                    item["device"] = None

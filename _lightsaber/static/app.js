@@ -1,5 +1,5 @@
-import * as THREE from "./vendor/v01851/three.module.min.js";
-import { handleBridgeEvent, onYawRecenter } from "/static/mode-overlay.js";
+import * as THREE from "/static/vendor/v01851/three.module.min.js";
+import { handleBridgeEvent, onActiveHandPacket, onYawRecenter } from "/static/mode-overlay.js";
 
 const canvas = document.querySelector("#viewport");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
@@ -153,6 +153,12 @@ onYawRecenter(() => {
   if (!sensorActive) return;
   lastEuler = { ...lastEuler, yaw: 0 };
   setEuler(lastEuler, true);
+});
+onActiveHandPacket((packet) => {
+  if (packet?.orientation) {
+    lastEuler = { ...packet.orientation };
+    setEuler(packet.orientation, true);
+  }
 });
 
 function connectMotionBridge() {

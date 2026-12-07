@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -11,9 +12,11 @@ from typing import Any, Callable
 
 from fastapi import WebSocket
 
-from .filters import create_filter
+from .filters import ALGORITHMS, create_filter
 from .models import SensorPacket
 from .motion_filter import OrientationFilter
+from .rust_filter import rust_available
+from .shortcut import ShortcutEngine
 from .yaw_assist import YawAssist, YawAssistConfig
 
 
@@ -89,18 +92,28 @@ class BoardStats:
 class SensorHub:
     def __init__(
         self,
-        filter_factory: Callable[[], OrientationFilter] = create_filter,
+        filter_factory: Callable[[], OrientationFilter] | None = None,
         assist_config: YawAssistConfig | None = None,
+        shortcut_engine: ShortcutEngine | None = None,
     ) -> None:
         self.channels: set[ClientChannel] = set()
         self.latest: dict[str, dict[str, Any]] = {}
         self.samples: dict[str, deque[SensorPacket]] = defaultdict(lambda: deque(maxlen=250))
-        self.filters: dict[str, OrientationFilter] = defaultdict(filter_factory)
+        self.algorithm = os.environ.get("SOLVE_TOY_FILTER", "complementary").lower()
+        if self.algorithm not in ALGORITHMS:
+            self.algorithm = "complementary"
+        factory = filter_factory or (lambda: create_filter(algorithm=self.algorithm))
+        self.filters: dict[str, OrientationFilter] = defaultdict(factory)
         self.assists: dict[str, YawAssist] = defaultdict(YawAssist)
         self.assist_config = assist_config or YawAssistConfig()
+        self.shortcut = shortcut_engine or ShortcutEngine()
+        self._command_broadcaster: Callable[[str], list[str]] | None = None
         self.stats: dict[str, BoardStats] = defaultdict(BoardStats)
         self.sources: dict[str, str] = {}
         self.bad_lines = 0
+
+    def set_command_broadcaster(self, broadcaster: Callable[[str], list[str]]) -> None:
+        self._command_broadcaster = broadcaster
 
     # -- clients -----------------------------------------------------------
     def connect(self, websocket: WebSocket) -> ClientChannel:
@@ -120,6 +133,31 @@ class SensorHub:
                 self.channels.discard(channel)
             else:
                 channel.offer(text)
+
+    # -- runtime filter selection ------------------------------------------
+    def filter_info(self) -> dict[str, Any]:
+        using_rust = (
+            self.algorithm == "complementary"
+            and rust_available()
+            and os.environ.get("SOLVE_TOY_NO_RUST") != "1"
+        )
+        return {
+            "algorithm": self.algorithm,
+            "backend": "rust" if using_rust else "python",
+            "available": list(ALGORITHMS),
+        }
+
+    def set_algorithm(self, algorithm: str) -> dict[str, Any]:
+        normalized = algorithm.strip().lower()
+        # Validate eagerly before swapping existing board filters.
+        create_filter(algorithm=normalized)
+        self.algorithm = normalized
+        self.filters = defaultdict(lambda: create_filter(algorithm=self.algorithm))
+        for board in list(self.assists):
+            self.assists[board].reset(count_event=False)
+        info = self.filter_info()
+        self._broadcast({"type": "filter", "filter": info})
+        return info
 
     # -- data flow ---------------------------------------------------------
     async def publish(self, packet: SensorPacket, source: str) -> None:
@@ -145,6 +183,15 @@ class SensorHub:
         }
         self.latest[board] = output
         self._broadcast(output)
+
+        events, commands = self.shortcut.observe(
+            board, dict(packet.extra), filtered["gyro_aligned"], packet.received_at
+        )
+        if commands and self._command_broadcaster is not None:
+            for cmd in commands:
+                self._command_broadcaster(cmd)
+        for evt in events:
+            self._broadcast(evt)
 
     def recenter(self, board: str | None = None, trigger: str = "web") -> list[str]:
         """Instantly reset yaw to 0° on one or all known boards without flat calibration."""
@@ -177,6 +224,13 @@ class SensorHub:
         cfg = self.assist_config.as_dict()
         self._broadcast({"type": "assist", "config": cfg})
         return cfg
+
+    def update_shortcut(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "os_keys_enabled" in payload:
+            self.shortcut.set_os_keys(payload["os_keys_enabled"])
+        state = self.shortcut.status()
+        self._broadcast({"type": "shortcut_config", "shortcut": state})
+        return state
 
     async def broadcast_event(self, event: dict[str, Any], source: str) -> None:
         board = str(event.get("board", "")).strip().upper()
@@ -231,4 +285,6 @@ class SensorHub:
             "ws_clients": len(self.channels),
             "ws_dropped": sum(channel.dropped for channel in self.channels),
             "assist_config": self.assist_config.as_dict(),
+            "filter": self.filter_info(),
+            "shortcut": self.shortcut.status(),
         }

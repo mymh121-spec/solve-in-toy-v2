@@ -96,3 +96,12 @@ footer { color: var(--muted); font: .7rem ui-monospace, monospace; padding: 18px
 .yaw-metric[data-level="fair"] span { color: #ffb85c; }
 .yaw-metric[data-level="recenter"] { border-color: rgba(255,112,135,.75); background: rgba(255,112,135,.1); }
 .yaw-metric[data-level="recenter"] span { color: var(--red); }
+
+.connection-chip.reconnecting { color: #ffb85c; border-color: rgba(255,184,92,.4); background: rgba(255,184,92,.1); }
+.shortcut-sub { display: block; color: var(--muted); font-size: .82rem; margin-top: 4px; }
+.shortcut-os-toggle { margin-top: 8px; width: fit-content; }
+.assist-toggles select { min-height: 36px; border-radius: 999px; font-size: .78rem; padding: 0 28px 0 12px; }
+.chart-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.chart-board-tabs { display: inline-flex; gap: 4px; padding: 3px; border-radius: 10px; border: 1px solid var(--line); background: rgba(5,13,18,.65); }
+.chart-tab { background: transparent; color: var(--muted); padding: 5px 10px; border-radius: 7px; font: 700 .72rem ui-monospace, monospace; }
+.chart-tab.active { background: rgba(99,230,211,.16); color: var(--cyan); }

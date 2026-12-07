@@ -97,9 +97,9 @@ python -m pip install rust/dist/solve_toy_core-0.1.0-cp310-abi3-win_amd64.whl
 
 확장이 없어도 앱은 Python 구현으로 그대로 동작합니다. `tests/test_core.py`가 두 구현의 출력이 같은지 비교합니다.
 
-## 필터 선택
+## 필터 선택 (실시간 전환 지원)
 
-기본은 보완 필터(complementary)입니다. Madgwick 필터를 쓰려면 환경 변수를 설정합니다.
+대시보드 화면의 필터 드롭다운(또는 `POST /api/filter`)에서 서버 재시작 없이 **보완 필터(Complementary, Rust 가속)**와 **Madgwick 쿼터니언 필터**를 실시간으로 전환할 수 있습니다. 시작 기본값을 환경 변수로 지정하려면 다음과 같이 실행합니다.
 
 ```powershell
 $env:SOLVE_TOY_FILTER = "madgwick"
@@ -128,4 +128,7 @@ Madgwick는 `solve_toy/madgwick.py`에 Python 구현만 있습니다. 편향 추
 - Wi-Fi 보드의 `POST /api/sensor`는 `SOLVE_TOY_SENSOR_TOKEN` 환경 변수를 설정하면 `X-Sensor-Token` 헤더가 있어야 받습니다.
 - `GET /api/status`에 보드별 `link`(수신, 손실, 재시작 횟수)와 `ws_clients`, `ws_dropped`가 포함됩니다. 손실은 펌웨어 `seq`의 빈 구간으로 셉니다.
 - 대시보드의 WebSocket 클라이언트는 각자 제한된 큐를 가지며, 느린 클라이언트는 자기 메시지만 버립니다.
+- 시리얼 연결이 플레이 도중 일시적으로 끊기면 `SerialManager`가 자동으로 재연결(`reconnecting`)을 시도하며, `양손 자동 연결`(`POST /api/serial/connect-all`)로 추천 USB 보드들을 한 번에 연결할 수 있습니다.
+- 3D 체험 화면에서는 양손 보드가 동시에 연결되어도 선택된 활성 손(`손: 자동(R) / RIGHT / LEFT`, 단축키 `H`)의 패킷만 반영되어 두 보드 간 핑퐁 떨림이 발생하지 않습니다.
+- `andrew.ino`의 `MODE_SHORTCUT` 제스처 단축키(손목 스냅 → `Ctrl+Z`, `Ctrl+Y`, `Ctrl+S`, `Ctrl+Shift+S`, 실제 OS 키 입력은 대시보드에서 선택 활성화)와 양손 위아래 10회 왕복 시 두 보드에 `EASTER=ON`을 자동 전송하는 이스터에그가 `solve_toy/shortcut.py`에 구현되어 있습니다.
 - 테스트 환경은 `python -m pip install -r requirements-dev.txt`로 준비합니다. GitHub Actions(`.github/workflows/ci.yml`)가 Python 구현과 Rust 구현을 각각 테스트합니다.

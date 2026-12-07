@@ -62,6 +62,8 @@ def _from_firmware(value: dict[str, Any], board: str, imu: dict[str, Any]) -> Se
         extra={
             "mode_id": str(value.get("mode_id", "raw")),
             "zero_valid": bool(value.get("zero_valid", False)),
+            "updown_count": max(0, int(value.get("updown_count", 0))),
+            "easter": bool(value.get("easter", False)),
             "firmware_calibration": calibration or "unknown",
             "device_id": str(value.get("device_id", "")).strip().lower(),
         },
@@ -78,6 +80,14 @@ def _from_legacy(value: dict[str, Any], board: str) -> SensorPacket:
     raw_gyro = value.get("gyro_raw")
     if isinstance(raw_gyro, dict) and all(axis in raw_gyro for axis in "xyz"):
         extra["gyro_raw"] = {axis: _number(raw_gyro[axis]) for axis in "xyz"}
+    if "mode_id" in value:
+        extra["mode_id"] = str(value["mode_id"])
+    if "zero_valid" in value:
+        extra["zero_valid"] = bool(value["zero_valid"])
+    if "updown_count" in value:
+        extra["updown_count"] = max(0, int(value["updown_count"]))
+    if "easter" in value:
+        extra["easter"] = bool(value["easter"])
     return SensorPacket(
         board=board,
         seq=int(value.get("seq", 0)),

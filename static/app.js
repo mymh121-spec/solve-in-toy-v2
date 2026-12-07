@@ -11,6 +11,7 @@ let reconnectTimer;
 let packets = 0;
 let lastRateAt = performance.now();
 let serialConnections = {};
+let chartBoardChoice = "AUTO";
 
 async function loadPorts(showMessage = false) {
   const select = document.querySelector("#portSelect");
@@ -46,20 +47,46 @@ function renderConnections() {
   host.replaceChildren();
   Object.entries(serialConnections).forEach(([port, item]) => {
     const chip = document.createElement("span");
-    chip.className = `connection-chip${item.status === "error" ? " error" : ""}`;
-    chip.textContent = `${port} · ${item.status.toUpperCase()}${item.error ? " · " + item.error : ""}`;
+    const extraClass = item.status === "error" ? " error" : item.status === "reconnecting" ? " reconnecting" : "";
+    chip.className = `connection-chip${extraClass}`;
+    const retryInfo = item.status === "reconnecting" && item.retries ? ` (${item.retries}회)` : "";
+    chip.textContent = `${port} · ${item.status.toUpperCase()}${retryInfo}${item.error ? " · " + item.error : ""}`;
     host.append(chip);
   });
   const selected = document.querySelector("#portSelect").value;
   const state = serialConnections[selected]?.status;
-  document.querySelector("#connectPort").disabled = !selected || ["connecting", "connected", "disconnecting"].includes(state);
-  document.querySelector("#disconnectPort").disabled = !["connecting", "connected"].includes(state);
+  document.querySelector("#connectPort").disabled = !selected || ["connecting", "connected", "reconnecting", "disconnecting"].includes(state);
+  document.querySelector("#disconnectPort").disabled = !["connecting", "connected", "reconnecting", "error"].includes(state);
   const statuses = Object.values(serialConnections);
   const connected = statuses.filter(item => item.status === "connected").length;
+  const reconnecting = statuses.filter(item => item.status === "reconnecting").length;
   const errors = statuses.filter(item => item.status === "error").length;
-  document.querySelector("#connectionMessage").textContent = connected
-    ? `${connected}개 포트 연결됨 · 다른 보드도 추가로 연결할 수 있습니다.`
-    : errors ? "연결 오류가 있습니다. 포트 점유 여부를 확인해 주세요." : "포트를 선택하고 CONNECT를 누르세요.";
+  document.querySelector("#connectionMessage").textContent = reconnecting
+    ? `${reconnecting}개 포트 자동 재연결 시도 중… 케이블 연결을 확인해 주세요.`
+    : connected
+      ? `${connected}개 포트 연결됨 · 다른 보드도 추가로 연결할 수 있습니다.`
+      : errors ? "연결 오류가 있습니다. 포트 점유 여부를 확인해 주세요." : "포트를 선택하고 CONNECT 또는 양손 자동 연결을 누르세요.";
+}
+
+async function connectAllPorts() {
+  const button = document.querySelector("#connectAllPorts");
+  button.disabled = true;
+  try {
+    const response = await fetch("/api/serial/connect-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ baudrate: Number(document.querySelector("#baudSelect").value) }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "일괄 연결 실패");
+    const list = result.connecting || [];
+    toast(list.length ? `추천 포트 연결 시작: ${list.join(", ")}` : "새로 연결할 추천 USB 포트가 없습니다.");
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+  await loadPorts();
 }
 
 async function connectPort() {
@@ -131,7 +158,7 @@ function ensureBoard(id) {
   const host = document.querySelector("#boards");
   host.insertAdjacentHTML("beforeend", boardTemplate(id));
   const card = host.lastElementChild;
-  const state = { id, card, source: null, boardCalibrationCapable: false, modeId: "raw", lastAt: 0, roll: 0, pitch: 0, yaw: 0, history: { x: [], y: [], z: [] } };
+  const state = { id, card, source: null, boardCalibrationCapable: false, modeId: "raw", updownCount: 0, easter: false, lastAt: 0, roll: 0, pitch: 0, yaw: 0, history: { x: [], y: [], z: [] } };
   boards.set(id, state);
   sortCards();
   return state;
@@ -155,6 +182,66 @@ function updateShortcutVisual() {
   if (activeBoards.length) {
     document.querySelector("#shortcutBoards").textContent =
       `${activeBoards.map(state => state.id).join(" + ")} · 키보드 입력 모드 활성화`;
+    const leftCount = boards.get("LEFT")?.updownCount || 0;
+    const rightCount = boards.get("RIGHT")?.updownCount || 0;
+    const easterActive = [...boards.values()].some(state => state.easter);
+    const progress = document.querySelector("#easterProgress");
+    if (progress) {
+      progress.textContent = easterActive
+        ? `양손 이스터에그 발동 중! (LEFT ${leftCount}/10 · RIGHT ${rightCount}/10 · LED GLITCH ON)`
+        : `양손 이스터에그(위아래 왕복 10회): LEFT ${leftCount}/10 · RIGHT ${rightCount}/10`;
+    }
+  }
+}
+
+function syncFilterControl(info) {
+  if (!info?.algorithm) return;
+  const select = document.querySelector("#filterSelect");
+  if (!select) return;
+  select.value = info.algorithm;
+  const compOpt = select.querySelector('option[value="complementary"]');
+  if (compOpt && info.backend) {
+    compOpt.textContent = info.backend === "rust" ? "보완 필터 (Rust 가속)" : "보완 필터 (Python)";
+  }
+}
+
+function syncShortcutControl(shortcut) {
+  if (!shortcut) return;
+  const toggle = document.querySelector("#toggleOsKeys");
+  if (toggle && typeof shortcut.os_keys_enabled === "boolean") {
+    toggle.checked = shortcut.os_keys_enabled;
+  }
+}
+
+async function changeFilterAlgorithm(algorithm) {
+  try {
+    const response = await fetch("/api/filter", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ algorithm }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "필터 전환 실패");
+    syncFilterControl(result.filter);
+    toast(`자세 필터 전환: ${result.filter.algorithm.toUpperCase()} (${result.filter.backend})`);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function changeShortcutOsKeys(enabled) {
+  try {
+    const response = await fetch("/api/shortcut", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ os_keys_enabled: enabled }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "단축키 설정 변경 실패");
+    syncShortcutControl(result.shortcut);
+    toast(enabled ? "실제 OS 단축키 입력이 켜졌습니다." : "실제 OS 단축키 입력이 꺼졌습니다.");
+  } catch (error) {
+    toast(error.message);
   }
 }
 
@@ -232,6 +319,8 @@ function updateBoard(packet) {
   state.source = packet.source || state.source;
   state.boardCalibrationCapable = Boolean(packet.board_calibration_capable);
   state.modeId = String(packet.mode_id || state.modeId || "raw").toLowerCase();
+  if (packet.updown_count != null) state.updownCount = Number(packet.updown_count) || 0;
+  if (packet.easter != null) state.easter = Boolean(packet.easter);
   const gyro = packet.gyro_aligned || packet.gyro;
   ["x", "y", "z"].forEach(axis => {
     setValue(state.card, `a${axis}`, packet.accel[axis]);
@@ -273,11 +362,25 @@ function connect() {
     const data = JSON.parse(event.data);
     if (data.type === "snapshot") {
       syncAssistControls(data.assist_config);
+      syncFilterControl(data.filter);
+      syncShortcutControl(data.shortcut);
       Object.values(data.boards || {}).forEach(updateBoard);
     } else if (data.type === "sensor") updateBoard(data);
     else if (data.type === "recenter") handleRecenterEvent(data);
     else if (data.type === "assist") syncAssistControls(data.config);
-    else if (data.type === "calibration") handleCalibrationEvent(data);
+    else if (data.type === "filter") syncFilterControl(data.filter);
+    else if (data.type === "shortcut_config") syncShortcutControl(data.shortcut);
+    else if (data.type === "shortcut") {
+      const label = document.querySelector("#shortcutLastAction");
+      const text = `최근 감지: ${data.board} · ${data.label} (${data.hotkey})${data.injected ? " · OS 전송됨" : ""}`;
+      if (label) label.textContent = text;
+      toast(text);
+    } else if (data.type === "easter_egg" && data.status === "triggered") {
+      toast("양손 위아래 10회 달성! 양쪽 보드에 EASTER=ON 글리치를 전송했습니다.");
+    } else if (data.type === "serial_state" && data.status === "reconnected") {
+      toast(`${data.port} 시리얼 재연결 완료`);
+      loadPorts();
+    } else if (data.type === "calibration") handleCalibrationEvent(data);
     else if (data.type === "error") toast(data.message || "보드 오류가 발생했습니다.");
   });
   socket.addEventListener("close", () => { setServer(false); reconnectTimer = setTimeout(connect, 1200); });
@@ -340,6 +443,18 @@ function toast(message) {
   node.timer = setTimeout(() => node.classList.remove("show"), 2600);
 }
 
+function pickChartBoard() {
+  if (chartBoardChoice !== "AUTO") {
+    return boards.get(chartBoardChoice) || null;
+  }
+  const now = performance.now();
+  const right = boards.get("RIGHT");
+  if (right && now - right.lastAt < 2000) return right;
+  const left = boards.get("LEFT");
+  if (left && now - left.lastAt < 2000) return left;
+  return right || left || [...boards.values()][0] || null;
+}
+
 function drawChart() {
   const canvas = document.querySelector("#gyroChart");
   const dpr = Math.min(devicePixelRatio || 1, 2);
@@ -350,7 +465,7 @@ function drawChart() {
   ctx.clearRect(0, 0, width, height);
   ctx.strokeStyle = "rgba(184,218,231,.09)"; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) { const y = i * height / 4; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke(); }
-  const selected = boards.get("RIGHT") || boards.get("LEFT") || [...boards.values()][0];
+  const selected = pickChartBoard();
   if (selected) ["x", "y", "z"].forEach(axis => {
     const values = selected.history[axis];
     ctx.strokeStyle = colors[axis]; ctx.lineWidth = 1.6; ctx.beginPath();
@@ -369,8 +484,22 @@ document.addEventListener("click", event => {
   if (alignId) calibrate(alignId);
   const recenterId = event.target.dataset.recenter;
   if (recenterId) recenterYaw(recenterId);
+  const chartTab = event.target.closest("[data-chart-board]");
+  if (chartTab) {
+    chartBoardChoice = chartTab.dataset.chartBoard;
+    document.querySelectorAll("[data-chart-board]").forEach(btn => {
+      btn.classList.toggle("active", btn === chartTab);
+    });
+  }
 });
 document.querySelector("#recenterAll").addEventListener("click", () => recenterYaw());
+document.querySelector("#connectAllPorts").addEventListener("click", connectAllPorts);
+document.querySelector("#filterSelect").addEventListener("change", event => {
+  changeFilterAlgorithm(event.target.value);
+});
+document.querySelector("#toggleOsKeys").addEventListener("change", event => {
+  changeShortcutOsKeys(event.target.checked);
+});
 document.querySelector("#toggleSoftCenter").addEventListener("change", event => {
   pushAssistConfig({ soft_center: event.target.checked });
 });

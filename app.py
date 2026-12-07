@@ -34,7 +34,20 @@ EXPERIENCE_STATIC = {
     "fishing-rod": ROOT / "_fishing_rod" / "static",
 }
 ALLOWED_BAUDRATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600}
-ALLOWED_COMMANDS = {"CAL_GYRO", "CAL_STATUS", "RESET_CAL", "RECENTER"}
+ALLOWED_COMMANDS = {
+    "CAL_GYRO",
+    "CAL_STATUS",
+    "RESET_CAL",
+    "RECENTER",
+    "EASTER=ON",
+    "EASTER=OFF",
+    "ZERO",
+    "ZERO=CLEAR",
+    "ZERO=CLEAR_ALL",
+    "MODE=RAW",
+    "MODE=MOTION",
+    "MODE=SHORTCUT",
+}
 USB_HINTS = (
     "USB SERIAL", "USB 직렬", "USB-SERIAL", "USB TO SERIAL", "USB-TO-SERIAL",
     "USB UART", "USB CDC", "CP210", "CH340", "CH341", "FTDI", "ARDUINO", "ADAFRUIT", "NRF",
@@ -68,6 +81,8 @@ def create_app(
     """Build an app with its own hub, serial manager and optional demo source."""
     hub = hub or SensorHub()
     serial_manager = SerialManager(hub)
+    if hub._command_broadcaster is None:
+        hub.set_command_broadcaster(serial_manager.broadcast_command)
     demo_source = DemoSource(hub) if demo else None
 
     @asynccontextmanager
@@ -140,6 +155,20 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "port": port, "status": "connecting"}
 
+    @app.post("/api/serial/connect-all")
+    async def api_serial_connect_all(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        try:
+            baudrate = int(body.get("baudrate", 115200))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="통신 속도는 숫자여야 합니다.") from exc
+        if baudrate not in ALLOWED_BAUDRATES:
+            raise HTTPException(status_code=422, detail="지원하지 않는 통신 속도입니다.")
+        detected = sorted(list_ports.comports(), key=_port_priority)
+        recommended = [item.device for item in detected if _port_priority(item)[0] <= 1]
+        result = serial_manager.connect_ports(recommended, baudrate, asyncio.get_running_loop())
+        return {"ok": True, **result}
+
     @app.delete("/api/serial/connect/{port}")
     async def api_serial_disconnect(port: str) -> dict[str, Any]:
         try:
@@ -209,6 +238,33 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"ok": True, "config": config}
 
+    @app.get("/api/filter")
+    async def api_get_filter() -> dict[str, Any]:
+        return {"ok": True, "filter": hub.filter_info()}
+
+    @app.post("/api/filter")
+    async def api_set_filter(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        algorithm = str(body.get("algorithm", "")).strip()
+        try:
+            info = hub.set_algorithm(algorithm)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "filter": info}
+
+    @app.get("/api/shortcut")
+    async def api_get_shortcut() -> dict[str, Any]:
+        return {"ok": True, "shortcut": hub.shortcut.status()}
+
+    @app.post("/api/shortcut")
+    async def api_set_shortcut(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        try:
+            state = hub.update_shortcut(body)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "shortcut": state}
+
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.accept()
@@ -219,6 +275,8 @@ def create_app(
                     "type": "snapshot",
                     "boards": hub.latest,
                     "assist_config": hub.assist_config.as_dict(),
+                    "filter": hub.filter_info(),
+                    "shortcut": hub.shortcut.status(),
                 }
             )
             while True:

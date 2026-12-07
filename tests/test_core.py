@@ -455,3 +455,150 @@ def test_nu40_button_recenter_event_and_web_api():
     updated = client.post("/api/assist", json={"edge_clamp": True, "edge_clamp_deg": 60}).json()
     assert updated["config"]["edge_clamp"] is True and updated["config"]["edge_clamp_deg"] == 60.0
     assert client.post("/api/assist", json={"edge_clamp_deg": 5}).status_code == 422
+
+
+# ---- Remaining gaps: shared vendor, shortcut mode, Easter egg, auto-reconnect, live filter ----
+
+import threading  # noqa: E402
+import time as _time  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from serial import SerialException  # noqa: E402
+
+from solve_toy.hub import SensorHub  # noqa: E402
+from solve_toy.serial_manager import SerialManager  # noqa: E402
+from solve_toy.shortcut import ShortcutEngine  # noqa: E402
+
+
+def test_shared_threejs_vendor_and_experience_pages():
+    client = TestClient(create_app())
+    assert client.get("/static/vendor/v01851/three.module.min.js").status_code == 200
+    assert client.get("/static/vendor/v01851/three.core.min.js").status_code == 200
+    for route in ("/lightsaber", "/tennis", "/gun", "/fishing"):
+        assert client.get(route).status_code == 200
+
+
+def test_dual_board_easter_egg_dispatches_easter_on_once():
+    dispatched: list[str] = []
+    hub = SensorHub()
+    hub.set_command_broadcaster(lambda cmd: dispatched.append(cmd) or ["COM3", "COM4"])
+    client = TestClient(create_app(hub=hub))
+
+    def send(board: str, count: int, seq: int):
+        client.post(
+            "/api/sensor",
+            json={
+                "type": "imu",
+                "hand": board[0],
+                "seq": seq,
+                "ts_ms": 1000 + seq * 10,
+                "mode_id": "shortcut",
+                "calibration": "ready",
+                "zero_valid": True,
+                "updown_count": count,
+                "imu": {"ax_g": 0, "ay_g": 0, "az_g": 1, "gx_dps": 0, "gy_dps": 0, "gz_dps": 0},
+            },
+        )
+
+    send("LEFT", 10, 1)
+    assert dispatched == []  # RIGHT hasn't reached 10 yet
+    send("RIGHT", 10, 2)
+    assert dispatched == ["EASTER=ON"]
+    # Subsequent packets at >= 10 must not spam EASTER=ON while latched
+    send("LEFT", 11, 3)
+    send("RIGHT", 12, 4)
+    assert dispatched == ["EASTER=ON"]
+
+
+def test_shortcut_flick_rebound_hysteresis_and_key_dispatch():
+    sent_keys: list[tuple[str, ...]] = []
+    engine = ShortcutEngine(os_keys_enabled=True, key_dispatcher=lambda keys: sent_keys.append(keys) or True)
+
+    # 1. Left flick (gz = +4.0) in shortcut mode -> UNDO (Ctrl+Z)
+    evts, _ = engine.observe("RIGHT", {"mode_id": "shortcut"}, {"x": 0.0, "y": 0.0, "z": 4.0}, 1000)
+    assert len(evts) == 1 and evts[0]["action"] == "UNDO"
+    assert sent_keys == [("CTRL", "Z")]
+
+    # 2. Immediate rebound right (gz = -3.9) after cooldown without quiet settle must NOT misfire REDO
+    evts_rebound, _ = engine.observe("RIGHT", {"mode_id": "shortcut"}, {"x": 0.0, "y": 0.0, "z": -3.9}, 1800)
+    assert evts_rebound == []
+
+    # 3. Four quiet frames re-arm the detector; downward flick (gy = +3.8) -> SAVE (Ctrl+S)
+    for k in range(4):
+        engine.observe("RIGHT", {"mode_id": "shortcut"}, {"x": 0.0, "y": 0.0, "z": 0.0}, 1900 + k * 10)
+    evts_save, _ = engine.observe("RIGHT", {"mode_id": "shortcut"}, {"x": 0.0, "y": 3.8, "z": 0.0}, 2000)
+    assert len(evts_save) == 1 and evts_save[0]["action"] == "SAVE"
+    assert sent_keys[-1] == ("CTRL", "S")
+
+
+def test_live_filter_switch_and_shortcut_config_api():
+    client = TestClient(create_app())
+    assert client.get("/api/filter").json()["filter"]["algorithm"] == "complementary"
+    res = client.post("/api/filter", json={"algorithm": "madgwick"})
+    assert res.status_code == 200 and res.json()["filter"] == {
+        "algorithm": "madgwick",
+        "backend": "python",
+        "available": ["complementary", "madgwick"],
+    }
+    assert client.post("/api/filter", json={"algorithm": "unknown"}).status_code == 422
+
+    assert client.get("/api/shortcut").json()["shortcut"]["os_keys_enabled"] is False
+    assert client.post("/api/shortcut", json={"os_keys_enabled": True}).json()["shortcut"]["os_keys_enabled"] is True
+    assert client.post("/api/shortcut", json={"os_keys_enabled": "yes"}).status_code == 422
+
+
+def test_serial_manager_auto_reconnects_after_mid_session_drop(monkeypatch):
+    hub = SensorHub()
+    manager = SerialManager(hub)
+    monkeypatch.setattr(
+        "solve_toy.serial_manager.list_ports.comports",
+        lambda: [SimpleNamespace(device="COM9")],
+    )
+
+    attempts = {"count": 0}
+    reconnected_packet_delivered = threading.Event()
+
+    class FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.25):
+            attempts["count"] += 1
+            if attempts["count"] == 2:
+                # First reconnect attempt fails while USB cable is still unplugged
+                raise SerialException("port temporarily missing")
+            self.is_open = True
+            self._attempt = attempts["count"]
+            self._emitted = False
+
+        def reset_input_buffer(self):
+            pass
+
+        def readline(self):
+            if not self._emitted:
+                self._emitted = True
+                seq = 1 if self._attempt == 1 else 2
+                return f'{{"board":"LEFT","seq":{seq},"accel":{{"x":0,"y":0,"z":9.8}},"gyro":{{"x":0,"y":0,"z":0}}}}\n'.encode()
+            if self._attempt == 1:
+                raise SerialException("USB cable wiggled")
+            reconnected_packet_delivered.set()
+            _time.sleep(0.05)
+            return b""
+
+        def close(self):
+            self.is_open = False
+
+    monkeypatch.setattr("solve_toy.serial_manager.serial.Serial", FakeSerial)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        manager.connect("COM9", 115200, loop)
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if reconnected_packet_delivered.is_set() and hub.stats["LEFT"].received >= 2:
+                break
+        snap = manager.snapshot()["COM9"]
+        manager.disconnect("COM9")
+        return snap
+
+    snap = asyncio.run(run())
+    assert attempts["count"] >= 3
+    assert snap["status"] == "connected"
+    assert hub.stats["LEFT"].received >= 2

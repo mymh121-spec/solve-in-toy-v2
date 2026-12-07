@@ -47,6 +47,12 @@
         <p class="eyebrow">SHORTCUT MODE</p>
         <h2>제스처 단축키 입력</h2>
         <span id="shortcutBoards">키보드 입력 모드 활성화</span>
+        <span id="shortcutLastAction" class="shortcut-sub">손목 스냅: 왼쪽 Ctrl+Z · 오른쪽 Ctrl+Y · 아래 Ctrl+S · 위 캡처</span>
+        <span id="easterProgress" class="shortcut-sub">양손 이스터에그(위아래 왕복 10회): LEFT 0/10 · RIGHT 0/10</span>
+        <label class="toggle-chip shortcut-os-toggle" title="켜면 감지된 단축키를 실제 Windows 키 입력으로 전송합니다">
+          <input id="toggleOsKeys" type="checkbox">
+          <span>실제 OS 단축키 입력 허용</span>
+        </label>
       </div>
       <img src="/static/keyboard-shortcut.png" alt="단축키 모드를 나타내는 검은색 키보드">
     </section>
@@ -62,6 +68,7 @@
         <select id="baudSelect" aria-label="통신 속도"><option value="115200">115200 baud</option></select>
         <button id="refreshPorts" class="secondary" type="button">새로고침</button>
         <button id="connectPort" type="button">CONNECT</button>
+        <button id="connectAllPorts" class="secondary" type="button" title="감지된 모든 추천 USB 시리얼 보드를 한 번에 연결합니다">양손 자동 연결</button>
         <button id="disconnectPort" class="danger" type="button" disabled>DISCONNECT</button>
       </div>
       <div id="activeConnections" class="active-connections"></div>
@@ -81,6 +88,10 @@
           <input id="toggleEdgeClamp" type="checkbox">
           <span>시야각 경계 보정 (±75°)</span>
         </label>
+        <select id="filterSelect" aria-label="자세 추정 필터 알고리즘" title="서버 재시작 없이 자세 필터를 즉시 전환합니다">
+          <option value="complementary">보완 필터 (Complementary)</option>
+          <option value="madgwick">Madgwick 쿼터니언 필터</option>
+        </select>
       </div>
     </section>
 
@@ -100,7 +111,14 @@
     <section class="chart-panel">
       <div class="section-heading">
         <div><p class="eyebrow">GYROSCOPE</p><h2>실시간 회전 속도</h2></div>
-        <div class="legend"><span class="x">X</span><span class="y">Y</span><span class="z">Z</span></div>
+        <div class="chart-controls">
+          <div class="chart-board-tabs" role="tablist" aria-label="그래프 표시 보드">
+            <button type="button" class="chart-tab active" data-chart-board="AUTO">자동</button>
+            <button type="button" class="chart-tab" data-chart-board="LEFT">LEFT</button>
+            <button type="button" class="chart-tab" data-chart-board="RIGHT">RIGHT</button>
+          </div>
+          <div class="legend"><span class="x">X</span><span class="y">Y</span><span class="z">Z</span></div>
+        </div>
       </div>
       <canvas id="gyroChart" height="260" aria-label="자이로 실시간 그래프"></canvas>
     </section>
