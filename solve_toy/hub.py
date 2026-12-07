@@ -14,6 +14,7 @@ from fastapi import WebSocket
 from .filters import create_filter
 from .models import SensorPacket
 from .motion_filter import OrientationFilter
+from .yaw_assist import YawAssist, YawAssistConfig
 
 
 def _dump(message: dict[str, Any]) -> str:
@@ -86,11 +87,17 @@ class BoardStats:
 
 
 class SensorHub:
-    def __init__(self, filter_factory: Callable[[], OrientationFilter] = create_filter) -> None:
+    def __init__(
+        self,
+        filter_factory: Callable[[], OrientationFilter] = create_filter,
+        assist_config: YawAssistConfig | None = None,
+    ) -> None:
         self.channels: set[ClientChannel] = set()
         self.latest: dict[str, dict[str, Any]] = {}
         self.samples: dict[str, deque[SensorPacket]] = defaultdict(lambda: deque(maxlen=250))
         self.filters: dict[str, OrientationFilter] = defaultdict(filter_factory)
+        self.assists: dict[str, YawAssist] = defaultdict(YawAssist)
+        self.assist_config = assist_config or YawAssistConfig()
         self.stats: dict[str, BoardStats] = defaultdict(BoardStats)
         self.sources: dict[str, str] = {}
         self.bad_lines = 0
@@ -121,26 +128,79 @@ class SensorHub:
         self.sources[board] = source
         self.stats[board].observe(packet.seq)
         filtered = self.filters[board].process(packet)
+        raw_yaw = filtered["orientation"]["yaw"]
+        assisted_yaw, yaw_health = self.assists[board].apply(
+            raw_yaw,
+            filtered["gyro_aligned"],
+            filtered["stationary"],
+            packet.received_at,
+            self.assist_config,
+        )
+        filtered["orientation"] = {**filtered["orientation"], "yaw": assisted_yaw}
         output = {
             **packet.to_dict(),
             "source": source,
             **filtered,
+            "yaw_assist": yaw_health,
         }
         self.latest[board] = output
         self._broadcast(output)
 
+    def recenter(self, board: str | None = None, trigger: str = "web") -> list[str]:
+        """Instantly reset yaw to 0° on one or all known boards without flat calibration."""
+        if board:
+            targets = [board.strip().upper()]
+        else:
+            known = set(self.latest) | set(self.filters)
+            targets = sorted(known) if known else ["LEFT", "RIGHT"]
+
+        now_ms = round(time.time() * 1000)
+        for key in targets:
+            self.filters[key].recenter_yaw()
+            self.assists[key].reset(now_ms=now_ms, count_event=True)
+            latest = self.latest.get(key)
+            if latest is not None:
+                latest["orientation"] = {**latest["orientation"], "yaw": 0.0}
+                latest["yaw_assist"] = self.assists[key].health(0.0, 0.0, now_ms)
+            self._broadcast(
+                {
+                    "type": "recenter",
+                    "board": key,
+                    "trigger": trigger,
+                    "recenter_count": self.assists[key].recenter_count,
+                }
+            )
+        return targets
+
+    def update_assist(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.assist_config.update_from(payload)
+        cfg = self.assist_config.as_dict()
+        self._broadcast({"type": "assist", "config": cfg})
+        return cfg
+
     async def broadcast_event(self, event: dict[str, Any], source: str) -> None:
+        board = str(event.get("board", "")).strip().upper()
+        event_type = event.get("type")
+        event_name = str(event.get("event", "")).strip().upper()
+
+        # NU-40 BUTTON2 short press (or USB RECENTER) sends a recenter event.
+        if event_type == "recenter" or (event_type == "event" and event_name == "RECENTER"):
+            trigger = str(event.get("trigger", "board_button"))
+            self.recenter(board or None, trigger=trigger)
+            return
+
         # CAL_GYRO is performed by the firmware. Once it succeeds, also reset
         # the server-side orientation reference so the pose resting on the
         # floor becomes roll=0, pitch=0 and yaw=0 on the dashboard.
-        board = str(event.get("board", "")).strip().upper()
-        if event.get("type") == "calibration" and event.get("status") == "complete" and board:
+        if event_type == "calibration" and event.get("status") == "complete" and board:
             try:
                 pose_reference = self.filters[board].zero_pose(list(self.samples.get(board, ())))
+                self.assists[board].reset(count_event=False)
                 event = {**event, "pose_zeroed": True, "pose_reference_deg": pose_reference}
                 latest = self.latest.get(board)
                 if latest is not None:
                     latest["orientation"] = {"roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+                    latest["yaw_assist"] = self.assists[board].health(0.0, 0.0)
             except ValueError:
                 event = {**event, "pose_zeroed": False}
         self._broadcast({**event, "source": source})
@@ -149,10 +209,11 @@ class SensorHub:
         key = board.strip().upper()
         recent = list(self.samples.get(key, ()))
         result = self.filters[key].manual_calibrate(recent)
+        self.assists[key].reset(count_event=False)
         return {"ok": True, "board": key, **result}
 
     def status(self) -> dict[str, Any]:
-        now = time.time() * 1000
+        now = round(time.time() * 1000)
         boards = {}
         for board, packet in self.latest.items():
             boards[board] = {
@@ -162,10 +223,12 @@ class SensorHub:
                 "calibrated": packet.get("calibrated", False),
                 "stationary": packet.get("stationary", False),
                 "link": self.stats[board].as_dict(),
+                "yaw_assist": packet.get("yaw_assist") or self.assists[board].health(now_ms=now),
             }
         return {
             "boards": boards,
             "bad_lines": self.bad_lines,
             "ws_clients": len(self.channels),
             "ws_dropped": sum(channel.dropped for channel in self.channels),
+            "assist_config": self.assist_config.as_dict(),
         }

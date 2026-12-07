@@ -279,3 +279,179 @@ def test_sensor_token_enforced():
     assert client.post("/api/sensor", json=body).status_code == 401
     assert client.post("/api/sensor", json=body, headers={"X-Sensor-Token": "bad"}).status_code == 401
     assert client.post("/api/sensor", json=body, headers={"X-Sensor-Token": "s3cret"}).status_code == 200
+
+
+# ---- 6-axis drift mitigation (Signal Level + UX Level + NU-40 button) ------
+
+from solve_toy.yaw_assist import YawAssist, YawAssistConfig  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        PythonMotionFilter,
+        MadgwickMotionFilter,
+        pytest.param(RustMotionFilter, marks=pytest.mark.skipif(not rust_available(), reason="no rust")),
+    ],
+)
+def test_hardware_timestamp_eliminates_serial_jitter(factory):
+    clean, jittered = factory(), factory()
+    for i in range(120):
+        hw_ts = 1000 + i * 10
+        # Simulate severe USB serial burst buffering on received_at (1ms then 19ms gaps).
+        burst_rx = 1000 + (i // 2) * 20 + (i % 2)
+        p_clean = SensorPacket("L", i, hw_ts, hw_ts, Vec3(0, 0, G), Vec3(0, 0, 1.2), calibrated_on_board=True)
+        p_jitter = SensorPacket("L", i, hw_ts, burst_rx, Vec3(0, 0, G), Vec3(0, 0, 1.2), calibrated_on_board=True)
+        out_clean = clean.process(p_clean)
+        out_jitter = jittered.process(p_jitter)
+    assert out_clean["orientation"]["yaw"] == pytest.approx(out_jitter["orientation"]["yaw"], abs=1e-3)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        PythonMotionFilter,
+        pytest.param(RustMotionFilter, marks=pytest.mark.skipif(not rust_available(), reason="no rust")),
+    ],
+)
+def test_tilted_world_yaw_turn_preserves_full_angle(factory):
+    flt = factory()
+    pitch = math.radians(40)
+    omega = 1.0  # 1 rad/s around world vertical while pitched 40 deg nose-down
+    ax, az = -G * math.sin(pitch), G * math.cos(pitch)
+    gx, gz = -omega * math.sin(pitch), omega * math.cos(pitch)
+    for i in range(101):
+        t = 1000 + i * 10
+        out = flt.process(SensorPacket("L", i, t, t, Vec3(ax, 0, az), Vec3(gx, 0, gz), calibrated_on_board=True))
+    assert out["orientation"]["yaw"] == pytest.approx(math.degrees(1.0), abs=2.0)
+    assert abs(out["orientation"]["roll"]) < 1.5
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        PythonMotionFilter,
+        MadgwickMotionFilter,
+        pytest.param(RustMotionFilter, marks=pytest.mark.skipif(not rust_available(), reason="no rust")),
+    ],
+)
+def test_board_calibrated_residual_bias_freezes_at_rest(factory):
+    """NU-40 firmware with residual thermal bias must still enter stationary and freeze yaw."""
+    flt = factory()
+    yaws = []
+    for i in range(250):
+        t = 1000 + i * 10
+        # calibrated_on_board=True, board_stationary=False, 0.015 rad/s (~0.86 deg/s) thermal drift
+        pkt = SensorPacket("L", i, t, t, Vec3(0, 0, G), Vec3(0, 0, 0.015), calibrated_on_board=True)
+        out = flt.process(pkt)
+        yaws.append(out["orientation"]["yaw"])
+    assert out["stationary"] is True
+    # After entering stillness (~frame 20), yaw must stay completely frozen.
+    assert yaws[-1] == yaws[30]
+
+
+def test_constant_rate_tilt_rotation_not_mistaken_for_rest():
+    samples = _roll_packets(0.8, 1.2)
+    assert PythonMotionFilter._stable_window(samples) is False
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        PythonMotionFilter,
+        MadgwickMotionFilter,
+        pytest.param(RustMotionFilter, marks=pytest.mark.skipif(not rust_available(), reason="no rust")),
+    ],
+)
+def test_recenter_yaw_preserves_live_tilt(factory):
+    flt = factory()
+    tilt = math.radians(25)
+    # Start flat so zero_roll=0, then tilt 25 deg and turn in yaw.
+    flt.process(make_packet((0, 0, G), (0, 0, 0), 1000, calibrated_on_board=True))
+    for i in range(1, 260):
+        out = flt.process(
+            make_packet(
+                (0, G * math.sin(tilt), G * math.cos(tilt)),
+                (0, 0, 1.0 if i <= 80 else 0.0),
+                1000 + i * 10,
+                calibrated_on_board=True,
+                board_stationary=(i > 80),
+            )
+        )
+    roll_before = out["orientation"]["roll"]
+    assert roll_before == pytest.approx(25.0, abs=1.5)
+    assert abs(out["orientation"]["yaw"]) > 30
+    flt.recenter_yaw()
+    after = flt.process(
+        make_packet(
+            (0, G * math.sin(tilt), G * math.cos(tilt)),
+            (0, 0, 0),
+            1000 + 260 * 10,
+            calibrated_on_board=True,
+            board_stationary=True,
+        )
+    )
+    assert after["orientation"]["yaw"] == 0.0
+    assert after["orientation"]["roll"] == pytest.approx(roll_before, abs=0.5)
+
+
+def test_yaw_assist_edge_clamp_mousepad_effect():
+    assist = YawAssist()
+    cfg = YawAssistConfig(soft_center=False, edge_clamp=True, edge_clamp_deg=75.0)
+    # Turn past +75 deg to +95 deg -> clamps at +75 and shifts offset by +20.
+    yaw, _ = assist.apply(95.0, {"x": 0, "y": 0, "z": 1.0}, False, 1000, cfg)
+    assert yaw == 75.0
+    # Bring hand back by 75 deg (raw = 20 deg) -> lands right back at 0 deg center!
+    yaw_back, _ = assist.apply(20.0, {"x": 0, "y": 0, "z": -1.0}, False, 1500, cfg)
+    assert yaw_back == 0.0
+
+
+def test_yaw_assist_soft_center_never_creeps_on_desk_but_heals_hand_sway():
+    assist = YawAssist()
+    cfg = YawAssistConfig(soft_center=True, soft_center_deg_per_s=10.0, edge_clamp=False)
+    # Sitting rigid on desk (stationary=True) at 12 deg: must NOT creep on its own.
+    for i in range(50):
+        yaw_desk, _ = assist.apply(12.0, {"x": 0, "y": 0, "z": 0}, True, 1000 + i * 20, cfg)
+    assert yaw_desk == 12.0
+    # Gentle handheld sway (stationary=False, small gyro=0.1 rad/s): smoothly heals toward 0 deg.
+    for i in range(60):
+        yaw_hand, _ = assist.apply(12.0, {"x": 0.1, "y": 0, "z": 0}, False, 2000 + i * 20, cfg)
+    assert yaw_hand < 6.0
+
+
+def test_nu40_button_recenter_event_and_web_api():
+    app = create_app()
+    client = TestClient(app)
+    with client.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        for i in range(25):
+            client.post(
+                "/api/sensor",
+                json={
+                    "board": "LEFT",
+                    "seq": i,
+                    "timestamp_ms": 1000 + i * 10,
+                    "calibrated_on_board": True,
+                    "accel": {"x": 0, "y": 0, "z": 9.80665},
+                    "gyro": {"x": 0, "y": 0, "z": 1.5},
+                },
+            )
+            last_msg = ws.receive_json()
+        assert abs(last_msg["orientation"]["yaw"]) > 10
+
+        # Simulate NU-40 BUTTON2 short press event arriving over USB serial.
+        asyncio.run(
+            app.state.hub.broadcast_event(
+                {"type": "recenter", "board": "LEFT", "trigger": "button"}, "serial:COM3"
+            )
+        )
+        event_msg = ws.receive_json()
+        assert event_msg["type"] == "recenter" and event_msg["trigger"] == "button"
+        assert app.state.hub.latest["LEFT"]["orientation"]["yaw"] == 0.0
+
+    # Web API recenter & assist endpoints
+    assert client.post("/api/recenter/LEFT").json() == {"ok": True, "boards": ["LEFT"]}
+    assert client.get("/api/assist").json()["config"]["soft_center"] is True
+    updated = client.post("/api/assist", json={"edge_clamp": True, "edge_clamp_deg": 60}).json()
+    assert updated["config"]["edge_clamp"] is True and updated["config"]["edge_clamp_deg"] == 60.0
+    assert client.post("/api/assist", json={"edge_clamp_deg": 5}).status_code == 422

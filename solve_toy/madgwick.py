@@ -49,6 +49,12 @@ class MadgwickMotionFilter(PythonMotionFilter):
         self._q = _euler_to_quat(roll, pitch, 0.0)
         self._last_wrapped_yaw = 0.0
 
+    def recenter_yaw(self) -> float:
+        super().recenter_yaw()
+        self._q = _euler_to_quat(self.roll, self.pitch, 0.0)
+        self._last_wrapped_yaw = 0.0
+        return 0.0
+
     def _integrate(
         self, accel: Vec3, aligned: dict[str, float], dt: float, accel_is_gravity: bool
     ) -> None:

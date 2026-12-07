@@ -37,6 +37,7 @@ class RustMotionFilter:
             packet.gyro.x,
             packet.gyro.y,
             packet.gyro.z,
+            packet.timestamp_ms,
             packet.received_at,
             packet.calibrated_on_board,
             packet.board_stationary,
@@ -78,3 +79,6 @@ class RustMotionFilter:
             "pitch": round(math.degrees(pitch), 3),
             "yaw": 0.0,
         }
+
+    def recenter_yaw(self) -> float:
+        return float(self._core.recenter_yaw())

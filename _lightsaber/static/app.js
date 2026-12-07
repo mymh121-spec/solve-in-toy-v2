@@ -1,5 +1,5 @@
 import * as THREE from "./vendor/v01851/three.module.min.js";
-import { updateShortcutMode, updateShortcutSnapshot } from "/static/mode-overlay.js";
+import { handleBridgeEvent, onYawRecenter } from "/static/mode-overlay.js";
 
 const canvas = document.querySelector("#viewport");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
@@ -148,16 +148,23 @@ window.dispatchEvent(new CustomEvent("lightsaber-ready", { detail: window.lights
 
 // Optional live bridge: the asset also works standalone, and this adapter can be
 // removed or replaced later without touching the model.
+let lastEuler = { roll: 0, pitch: 0, yaw: 0 };
+onYawRecenter(() => {
+  if (!sensorActive) return;
+  lastEuler = { ...lastEuler, yaw: 0 };
+  setEuler(lastEuler, true);
+});
+
 function connectMotionBridge() {
   const protocol = location.protocol === "https:" ? "wss" : "ws";
   const socket = new WebSocket(`${protocol}://${location.host}/ws`);
   socket.addEventListener("message", (event) => {
-    const value = JSON.parse(event.data);
-    if (value.type === "snapshot") updateShortcutSnapshot(value.boards);
-    const packet = value.type === "snapshot" ? Object.values(value.boards || {}).find(v => v.board === "RIGHT") || Object.values(value.boards || {})[0] : value;
+    const packet = handleBridgeEvent(JSON.parse(event.data));
     if (!packet || packet.type !== "sensor") return;
-    updateShortcutMode(packet);
-    if (packet.orientation) setEuler(packet.orientation, true);
+    if (packet.orientation) {
+      lastEuler = { ...packet.orientation };
+      setEuler(packet.orientation, true);
+    }
     const gyro = packet.gyro_aligned || packet.gyro;
     if (gyro) setAngularVelocity(gyro.x, gyro.y, gyro.z);
   });

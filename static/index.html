@@ -67,17 +67,32 @@
       <div id="activeConnections" class="active-connections"></div>
     </section>
 
-    <section class="yaw-notice" role="note" aria-label="yaw 안내">
-      <strong>YAW(z축 회전) 안내</strong>
-      <span>이 센서는 지자기 없는 6축 IMU라서 yaw는 절대 기준 없이 자이로만 계산됩니다. 각 보드 카드의 YAW 값은 참고용이며 시간이 지나면 서서히 틀어질 수 있습니다. 틀어지면 센서를 평평하게 둔 뒤 영점 보정 버튼을 눌러 다시 맞추세요.</span>
+    <section class="yaw-notice" role="note" aria-label="yaw 안내 및 보조 설정">
+      <div class="yaw-notice-copy">
+        <strong>6축 IMU YAW(z축) 안내 및 드리프트 보정</strong>
+        <span>지자기 센서가 없는 6축 특성상 YAW는 시간이 지나면 서서히 흐를 수 있습니다. 손에 쥔 채로 <b>NU-40 보드의 BUTTON2 짧게 누름</b> 또는 키보드 <b>Space</b>를 누르면 바닥에 내려놓지 않고도 현재 바라보는 방향이 즉시 정면(0°)으로 맞춰집니다.</span>
+      </div>
+      <div class="assist-toggles" aria-label="YAW UX 보조 옵션">
+        <label class="toggle-chip" title="손에 들고 대기할 때 미세하게 누적된 YAW 오차를 정면(0°)으로 서서히 흡수합니다. 책상 위 정지 상태에서는 움직이지 않습니다.">
+          <input id="toggleSoftCenter" type="checkbox" checked>
+          <span>대기 중 소프트 센터링</span>
+        </label>
+        <label class="toggle-chip" title="좌우 ±75°를 넘겨 회전하면 마우스패드 가장자리처럼 기준점이 함께 밀려 정면 복귀 시 중앙이 자연스럽게 맞습니다.">
+          <input id="toggleEdgeClamp" type="checkbox">
+          <span>시야각 경계 보정 (±75°)</span>
+        </label>
+      </div>
     </section>
 
     <section class="toolbar" aria-label="대시보드 도구">
       <div>
-        <strong>보드 자체에서 영점을 계산합니다.</strong>
-        <span>센서를 바닥에 평평하게 놓고 누르세요. 보드는 자이로 편차를 보정하고, 현재 자세는 화면의 0° 기준으로 설정됩니다.</span>
+        <strong>정면 리셋(들고 있는 상태)과 바닥 영점 보정을 분리해 사용하세요.</strong>
+        <span>플레이 중 방향이 틀어졌을 때는 <b>정면 리셋</b>을, 처음 연결했거나 자이로 편차 자체를 다시 잡을 때는 바닥에 평평하게 놓고 <b>바닥 영점 보정</b>을 누르세요.</span>
       </div>
-      <button id="alignAll" type="button">양손 보드 영점 보정</button>
+      <div class="toolbar-actions">
+        <button id="recenterAll" type="button">양손 정면 리셋 (Space)</button>
+        <button id="alignAll" class="secondary" type="button">양손 바닥 영점 보정</button>
+      </div>
     </section>
 
     <section id="boards" class="board-grid" aria-live="polite"></section>

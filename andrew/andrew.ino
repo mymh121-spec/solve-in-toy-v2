@@ -22,7 +22,7 @@
  *
  * 버튼
  *   - BUTTON1(P0.11) 짧게 누름: 다음 모드(raw -> motion -> shortcut)
- *   - BUTTON2(P0.12) 짧게 누름: 이전 모드
+ *   - BUTTON2(P0.12) 짧게 누름: 현재 바라보는 방향을 화면 정면(YAW 0°)으로 즉시 리센터(RECENTER)
  *   - BUTTON1 1.5초 이상 길게 누름: 현재 모드에서 잡고 있는 자세를 6축 영점으로 저장
  *   - BUTTON2 1.5초 이상 길게 누름: 현재 모드의 6축 영점 삭제
  *   - 모드 값은 PC 패킷의 mode 필드에도 함께 전송
@@ -377,6 +377,8 @@ uint32_t sequenceNumber = 0;
 uint32_t nextSampleUs = 0;
 uint32_t lastErrorReportMs = 0;
 uint32_t lastLedToggleMs = 0;
+uint32_t recenterBlinkUntilMs = 0;
+uint8_t stationaryFrames = 0;
 bool ledState = false;
 String commandBuffer;
 
@@ -389,7 +391,7 @@ struct ButtonState {
 };
 
 ButtonState nextModeButton = {false, false, false, 0, 0};
-ButtonState previousModeButton = {false, false, false, 0, 0};
+ButtonState recenterButton = {false, false, false, 0, 0};
 bool zeroCaptureRequested = false;
 
 void resetVerticalGesture();
@@ -453,10 +455,45 @@ void emitCalibrationEvent(const char* status) {
   Serial.println(F("\"}"));
 }
 
+void emitRecenterEvent(const char* trigger) {
+  recenterBlinkUntilMs = millis() + 140;
+  Serial.print(F("{\"type\":\"recenter\",\"schema\":1,\"board\":\""));
+  Serial.print(boardName());
+  Serial.print(F("\",\"trigger\":\""));
+  Serial.print(trigger);
+  Serial.print(F("\",\"ts_ms\":"));
+  Serial.print(millis());
+  Serial.println(F("}"));
+}
+
 void emitSample(const ImuSample& sample) {
-  const float correctedGx = sample.gx - gyroBiasX;
-  const float correctedGy = sample.gy - gyroBiasY;
-  const float correctedGz = sample.gz - gyroBiasZ;
+  float correctedGx = sample.gx - gyroBiasX;
+  float correctedGy = sample.gy - gyroBiasY;
+  float correctedGz = sample.gz - gyroBiasZ;
+
+  const float accelNormG = sqrtf(sample.ax * sample.ax + sample.ay * sample.ay + sample.az * sample.az);
+  const float gyroNormDps = sqrtf(correctedGx * correctedGx + correctedGy * correctedGy + correctedGz * correctedGz);
+  const bool quietNow = (calibrationState == CAL_READY) &&
+                        (fabsf(accelNormG - 1.0f) < 0.08f) &&
+                        (gyroNormDps < 1.8f);
+  if (quietNow) {
+    if (stationaryFrames < 60) {
+      ++stationaryFrames;
+    }
+  } else {
+    stationaryFrames = 0;
+  }
+  const bool isStationary = (stationaryFrames >= 18);
+  if (isStationary) {
+    // 정지 구간마다 온도 변화로 미세하게 밀린 자이로 영점을 서서히 추적합니다.
+    const float kBiasAlpha = 0.003f;
+    gyroBiasX = (1.0f - kBiasAlpha) * gyroBiasX + kBiasAlpha * sample.gx;
+    gyroBiasY = (1.0f - kBiasAlpha) * gyroBiasY + kBiasAlpha * sample.gy;
+    gyroBiasZ = (1.0f - kBiasAlpha) * gyroBiasZ + kBiasAlpha * sample.gz;
+    correctedGx = 0.0f;
+    correctedGy = 0.0f;
+    correctedGz = 0.0f;
+  }
 
   const ModeZero& zero = modeZeros[static_cast<uint8_t>(inputMode)];
   const float relativeAx = zero.valid ? sample.ax - zero.ax : sample.ax;
@@ -480,6 +517,8 @@ void emitSample(const ImuSample& sample) {
   Serial.print(calibrationString());
   Serial.print(F("\",\"zero_valid\":"));
   Serial.print(zero.valid ? F("true") : F("false"));
+  Serial.print(F(",\"stationary\":"));
+  Serial.print(isStationary ? F("true") : F("false"));
   Serial.print(F(",\"updown_count\":"));
   Serial.print(upDownCount);
   Serial.print(F(",\"easter\":"));
@@ -716,7 +755,9 @@ void updateLed(uint32_t nowMs) {
   }
 
   if (calibrationState == CAL_READY) {
-    setLed(true);
+    // 리센터 버튼을 누른 직후에는 짧게 LED를 껐다 켜서 물리 피드백을 줍니다.
+    const bool blinkOff = (static_cast<int32_t>(recenterBlinkUntilMs - nowMs) > 0);
+    setLed(!blinkOff);
     return;
   }
 
@@ -799,6 +840,11 @@ void processCommand(String command) {
     return;
   }
 
+  if (command == "RECENTER" || command == "YAW_ZERO") {
+    emitRecenterEvent("usb");
+    return;
+  }
+
   if (command == "PING") {
     printComment("PONG");
     return;
@@ -855,8 +901,13 @@ void updateButton(ButtonState& button, uint8_t pin, int8_t modeDelta, uint32_t n
       button.pressStartMs = nowMs;
       button.longPressHandled = false;
     } else if (!button.longPressHandled) {
-      // 짧게 누른 경우에만 모드를 변경합니다.
-      changeMode(modeDelta);
+      if (modeDelta > 0) {
+        // BUTTON1 짧게 누름: 다음 모드로 순환합니다.
+        changeMode(modeDelta);
+      } else {
+        // BUTTON2 짧게 누름: 손에 쥔 채 현재 방향을 화면 정면(YAW 0°)으로 즉시 리센터합니다.
+        emitRecenterEvent("button");
+      }
     }
   }
 
@@ -877,7 +928,7 @@ void updateButton(ButtonState& button, uint8_t pin, int8_t modeDelta, uint32_t n
 
 void updateModeButtons(uint32_t nowMs) {
   updateButton(nextModeButton, LEFT_BUTTON_PIN, +1, nowMs);
-  updateButton(previousModeButton, RIGHT_BUTTON_PIN, -1, nowMs);
+  updateButton(recenterButton, RIGHT_BUTTON_PIN, -1, nowMs);
 }
 
 void readUsbCommands() {

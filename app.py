@@ -34,7 +34,7 @@ EXPERIENCE_STATIC = {
     "fishing-rod": ROOT / "_fishing_rod" / "static",
 }
 ALLOWED_BAUDRATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600}
-ALLOWED_COMMANDS = {"CAL_GYRO", "CAL_STATUS", "RESET_CAL"}
+ALLOWED_COMMANDS = {"CAL_GYRO", "CAL_STATUS", "RESET_CAL", "RECENTER"}
 USB_HINTS = (
     "USB SERIAL", "USB 직렬", "USB-SERIAL", "USB TO SERIAL", "USB-TO-SERIAL",
     "USB UART", "USB CDC", "CP210", "CH340", "CH341", "FTDI", "ARDUINO", "ADAFRUIT", "NRF",
@@ -186,12 +186,41 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/recenter")
+    async def api_recenter_all() -> dict[str, Any]:
+        boards = hub.recenter(None, trigger="web")
+        return {"ok": True, "boards": boards}
+
+    @app.post("/api/recenter/{board}")
+    async def api_recenter_board(board: str) -> dict[str, Any]:
+        boards = hub.recenter(board, trigger="web")
+        return {"ok": True, "boards": boards}
+
+    @app.get("/api/assist")
+    async def api_get_assist() -> dict[str, Any]:
+        return {"ok": True, "config": hub.assist_config.as_dict()}
+
+    @app.post("/api/assist")
+    async def api_set_assist(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        try:
+            config = hub.update_assist(body)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "config": config}
+
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.accept()
         channel = hub.connect(websocket)
         try:
-            await websocket.send_json({"type": "snapshot", "boards": hub.latest})
+            await websocket.send_json(
+                {
+                    "type": "snapshot",
+                    "boards": hub.latest,
+                    "assist_config": hub.assist_config.as_dict(),
+                }
+            )
             while True:
                 await websocket.receive_text()
         except WebSocketDisconnect:

@@ -121,6 +121,7 @@ class SerialManager:
                         decoded = None
                     if isinstance(decoded, dict) and decoded.get("type") in {
                         "calibration",
+                        "recenter",
                         "status",
                         "error",
                         "event",

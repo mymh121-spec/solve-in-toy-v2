@@ -103,13 +103,19 @@ function boardTemplate(id) {
         <div><div class="metric-title">POSE · deg</div><div class="metrics">${poseCells()}</div></div>
       </div>
     </div>
-    <div class="card-actions"><span class="source">source: —</span><button type="button" data-align="${id}">보드 영점 보정</button></div>
+    <div class="card-actions">
+      <span class="source">source: —</span>
+      <div class="card-buttons">
+        <button type="button" class="recenter-btn" data-recenter="${id}" title="손에 쥔 채 현재 방향을 정면(YAW 0°)으로 즉시 맞춥니다 (NU-40 BUTTON2)">정면 리셋</button>
+        <button type="button" data-align="${id}" title="바닥에 평평하게 놓고 자이로 편차와 수평 영점을 보정합니다">바닥 영점 보정</button>
+      </div>
+    </div>
   </article>`;
 }
 
 function poseCells() {
-  return [["roll", "ROLL"], ["pitch", "PITCH"], ["yaw", "YAW ⚠"]].map(([key, label]) =>
-    `<div class="metric${key === "yaw" ? " yaw-metric" : ""}"${key === "yaw" ? ` title="6축 IMU는 yaw 절대 기준이 없어 시간이 지나면 틀어집니다. 영점 보정으로 다시 맞추세요."` : ""}><span>${label}</span><b data-value="${key}">0.0</b></div>`).join("");
+  return [["roll", "ROLL"], ["pitch", "PITCH"], ["yaw", "YAW · 안정"]].map(([key, label]) =>
+    `<div class="metric${key === "yaw" ? " yaw-metric" : ""}"${key === "yaw" ? ` data-level="good" title="6축 IMU는 yaw 절대 기준이 없어 시간이 지나면 흐를 수 있습니다. NU-40 보드의 BUTTON2 또는 정면 리셋 버튼으로 즉시 맞추세요."` : ""}><span>${label}</span><b data-value="${key}">0.0</b></div>`).join("");
 }
 
 function wrapDegrees(value) {
@@ -160,6 +166,64 @@ function setPose(card, key, value) {
   card.querySelector(`[data-value="${key}"]`).textContent = Number(value || 0).toFixed(1);
 }
 
+const DRIFT_LABELS = { good: "YAW · 안정", fair: "YAW · 주의", recenter: "YAW · 리센터 권장" };
+
+function updateYawHealth(card, assist) {
+  const cell = card.querySelector(".yaw-metric");
+  if (!cell || !assist) return;
+  const level = assist.level || "good";
+  cell.dataset.level = level;
+  const label = cell.querySelector("span");
+  if (label) label.textContent = DRIFT_LABELS[level] || "YAW";
+}
+
+function syncAssistControls(config) {
+  if (!config) return;
+  const soft = document.querySelector("#toggleSoftCenter");
+  const clamp = document.querySelector("#toggleEdgeClamp");
+  if (soft && typeof config.soft_center === "boolean") soft.checked = config.soft_center;
+  if (clamp && typeof config.edge_clamp === "boolean") clamp.checked = config.edge_clamp;
+}
+
+async function recenterYaw(boardId = null) {
+  try {
+    const url = boardId ? `/api/recenter/${encodeURIComponent(boardId)}` : "/api/recenter";
+    const response = await fetch(url, { method: "POST" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "정면 리셋 실패");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function pushAssistConfig(patch) {
+  try {
+    const response = await fetch("/api/assist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "보조 설정 변경 실패");
+    syncAssistControls(result.config);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function handleRecenterEvent(event) {
+  const state = boards.get(event.board);
+  if (state) {
+    state.yaw = 0;
+    setPose(state.card, "yaw", 0);
+    updateYawHealth(state.card, { level: "good" });
+    const cube = state.card.querySelector(".sensor-cube");
+    cube.style.transform = `rotateX(${DISPLAY_ZERO_TILT_DEG + state.pitch}deg) rotateY(0deg) rotateZ(${state.roll}deg)`;
+  }
+  const sourceLabel = event.trigger === "button" ? "NU-40 버튼" : "정면 리셋";
+  toast(`${event.board} · ${sourceLabel}으로 YAW 0° 정렬 완료`);
+}
+
 function updateBoard(packet) {
   const state = ensureBoard(packet.board);
   const now = performance.now();
@@ -189,6 +253,7 @@ function updateBoard(packet) {
   setPose(state.card, "roll", state.roll);
   setPose(state.card, "pitch", state.pitch);
   setPose(state.card, "yaw", wrapDegrees(state.yaw));
+  updateYawHealth(state.card, packet.yaw_assist);
   cube.style.transform = `rotateX(${DISPLAY_ZERO_TILT_DEG + state.pitch}deg) rotateY(${state.yaw}deg) rotateZ(${state.roll}deg)`;
   state.card.querySelector(".status-dot").classList.add("online");
   state.card.querySelector(".board-status span").textContent = packet.calibrated_on_board
@@ -206,8 +271,12 @@ function connect() {
   socket.addEventListener("open", () => setServer(true));
   socket.addEventListener("message", event => {
     const data = JSON.parse(event.data);
-    if (data.type === "snapshot") Object.values(data.boards || {}).forEach(updateBoard);
-    else if (data.type === "sensor") updateBoard(data);
+    if (data.type === "snapshot") {
+      syncAssistControls(data.assist_config);
+      Object.values(data.boards || {}).forEach(updateBoard);
+    } else if (data.type === "sensor") updateBoard(data);
+    else if (data.type === "recenter") handleRecenterEvent(data);
+    else if (data.type === "assist") syncAssistControls(data.config);
     else if (data.type === "calibration") handleCalibrationEvent(data);
     else if (data.type === "error") toast(data.message || "보드 오류가 발생했습니다.");
   });
@@ -296,8 +365,26 @@ function drawChart() {
 }
 
 document.addEventListener("click", event => {
-  const id = event.target.dataset.align;
-  if (id) calibrate(id);
+  const alignId = event.target.dataset.align;
+  if (alignId) calibrate(alignId);
+  const recenterId = event.target.dataset.recenter;
+  if (recenterId) recenterYaw(recenterId);
+});
+document.querySelector("#recenterAll").addEventListener("click", () => recenterYaw());
+document.querySelector("#toggleSoftCenter").addEventListener("change", event => {
+  pushAssistConfig({ soft_center: event.target.checked });
+});
+document.querySelector("#toggleEdgeClamp").addEventListener("change", event => {
+  pushAssistConfig({ edge_clamp: event.target.checked });
+});
+document.addEventListener("keydown", event => {
+  if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (event.code === "Space" || event.code === "KeyR") {
+    event.preventDefault();
+    recenterYaw();
+  }
 });
 document.querySelector("#alignAll").addEventListener("click", async () => {
   const ids = [...boards.keys()];

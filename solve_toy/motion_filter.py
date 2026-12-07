@@ -19,8 +19,10 @@ class OrientationFilter(Protocol):
 
     def zero_pose(self, samples: Sequence[SensorPacket]) -> dict[str, float]: ...
 
+    def recenter_yaw(self) -> float: ...
 
-def _accel_angles(accel: Vec3) -> tuple[float, float]:
+
+def _accel_angles(accel: Vec3 | dict[str, float]) -> tuple[float, float]:
     """Return accelerometer roll/pitch in radians."""
     roll = math.atan2(accel["y"], accel["z"])
     pitch = math.atan2(-accel["x"], math.hypot(accel["y"], accel["z"]))
@@ -47,12 +49,14 @@ class PythonMotionFilter:
         self.stationary = False
         self.stationary_count = 0
         self.last_received_at: int | None = None
+        self.last_timestamp_ms: int | None = None
         self.roll = 0.0
         self.pitch = 0.0
         self.yaw = 0.0
         self.zero_roll = 0.0
         self.zero_pitch = 0.0
         self.initialized = False
+        self._prev_aligned = {axis: 0.0 for axis in "xyz"}
         self.packet_window: deque[SensorPacket] = deque(maxlen=120)
 
     @staticmethod
@@ -69,6 +73,9 @@ class PythonMotionFilter:
         if abs(statistics.median(accel_norms) - PythonMotionFilter.GRAVITY) > 1.1:
             return False
         if statistics.pstdev(accel_norms) > 0.28:
+            return False
+        # Require gravity direction stability so smooth constant-rate rotation is not mistaken for rest.
+        if any(statistics.pstdev([item.accel[axis] for item in samples]) > 0.28 for axis in "xyz"):
             return False
         return all(
             statistics.pstdev([item.gyro[axis] for item in samples]) < 0.028
@@ -115,9 +122,6 @@ class PythonMotionFilter:
         if not window:
             raise ValueError("기준 자세를 설정할 센서 데이터가 없습니다.")
 
-        # Use the median acceleration vector so one noisy sample cannot tilt the
-        # reference. Gyro bias is calibrated on the board; this is the separate
-        # pose/reference part of the same web calibration action.
         reference_accel = {
             axis: statistics.median(item.accel[axis] for item in window)
             for axis in "xyz"
@@ -128,39 +132,72 @@ class PythonMotionFilter:
         self.zero_pitch = reference_pitch
         self.initialized = True
         self.last_received_at = None
+        self.last_timestamp_ms = None
         return {
             "roll": round(math.degrees(reference_roll), 3),
             "pitch": round(math.degrees(reference_pitch), 3),
             "yaw": 0.0,
         }
 
+    def recenter_yaw(self) -> float:
+        """Reset only yaw to 0° while keeping live roll/pitch tilt intact."""
+        self.yaw = 0.0
+        return 0.0
+
     def _set_pose(self, roll: float, pitch: float) -> None:
         """Reset the tracked pose to the given tilt with zero yaw."""
         self.roll = roll
         self.pitch = pitch
         self.yaw = 0.0
+        self._prev_aligned = {axis: 0.0 for axis in "xyz"}
+
+    def _compute_dt(self, timestamp_ms: int, received_at: int) -> float:
+        """Prefer the board hardware clock to avoid USB serial buffering jitter."""
+        prev_rx = self.last_received_at
+        self.last_received_at = received_at
+        rx_dt = 0.0 if prev_rx is None else min(0.05, max(0.001, (received_at - prev_rx) / 1000.0))
+
+        if timestamp_ms > 0:
+            prev_ts = self.last_timestamp_ms
+            self.last_timestamp_ms = timestamp_ms
+            if prev_ts is None:
+                return rx_dt
+            delta_ms = timestamp_ms - prev_ts
+            if 0 < delta_ms <= 500:
+                return min(0.05, max(0.0005, delta_ms / 1000.0))
+            if delta_ms < 0:
+                return 0.0
+        return rx_dt
 
     def _integrate(
-        self, accel: Vec3, aligned: dict[str, float], dt: float, accel_is_gravity: bool
+        self, accel: Vec3, rate: dict[str, float], dt: float, accel_is_gravity: bool
     ) -> None:
-        """Advance the orientation by one step (complementary filter)."""
+        """Advance orientation by one step using 3D ZYX Euler kinematics."""
         accel_roll, accel_pitch = _accel_angles(accel)
-        self.roll += aligned["x"] * dt
-        self.pitch += aligned["y"] * dt
-        # Accelerometer corrects roll/pitch drift only when its magnitude resembles gravity.
+        sr, cr = math.sin(self.roll), math.cos(self.roll)
+        sp = math.sin(self.pitch)
+        cp_raw = math.cos(self.pitch)
+        cp = math.copysign(max(0.15, abs(cp_raw)), cp_raw)
+
+        roll_rate = rate["x"] + (rate["y"] * sr + rate["z"] * cr) * (sp / cp)
+        pitch_rate = rate["y"] * cr - rate["z"] * sr
+        yaw_rate = (rate["y"] * sr + rate["z"] * cr) / cp
+
+        self.roll += roll_rate * dt
+        self.pitch += pitch_rate * dt
         if accel_is_gravity:
             correction = 0.035 if self.stationary else 0.012
             self.roll = _blend_angle(self.roll, accel_roll, correction)
             self.pitch = _blend_angle(self.pitch, accel_pitch, correction)
         # A 6-DoF IMU has no absolute yaw reference; freeze yaw while stationary.
         if not self.stationary:
-            self.yaw += aligned["z"] * dt
+            self.yaw += yaw_rate * dt
 
     def process(self, packet: SensorPacket) -> dict[str, Any]:
         board_calibrated = packet.calibrated_on_board
         if board_calibrated and not self.calibrated:
             self.offset = {axis: 0.0 for axis in "xyz"}
-            self.deadzone = {axis: 0.0 for axis in "xyz"}
+            self.deadzone = {axis: 0.008 for axis in "xyz"}
             self.calibrated = True
             self.auto_calibrated = False
 
@@ -172,54 +209,55 @@ class PythonMotionFilter:
             if self._stable_window(auto_samples):
                 self._apply_calibration(auto_samples, automatic=True)
 
-        now = packet.received_at
-        dt = 0.0 if self.last_received_at is None else min(0.05, max(0.001, (now - self.last_received_at) / 1000))
-        self.last_received_at = now
+        dt = self._compute_dt(packet.timestamp_ms, packet.received_at)
         accel = packet.accel
         accel_norm = math.sqrt(sum(accel[axis] ** 2 for axis in "xyz"))
         accel_is_gravity = abs(accel_norm - self.GRAVITY) < 0.75
 
         corrected = {
-            axis: packet.gyro[axis] if board_calibrated else packet.gyro[axis] - self.offset[axis]
+            axis: packet.gyro[axis] - self.offset[axis]
             for axis in "xyz"
         }
-        gyro_limit = max(0.045, min(0.11, math.sqrt(sum(value ** 2 for value in self.noise.values())) * 4.5))
-        quiet_now = (
-            packet.board_stationary
-            if board_calibrated
-            else self.calibrated
+        gyro_limit = max(
+            0.045, min(0.11, math.sqrt(sum(value ** 2 for value in self.noise.values())) * 4.5)
+        )
+        computed_quiet = (
+            self.calibrated
             and accel_is_gravity
             and math.sqrt(sum(value ** 2 for value in corrected.values())) < gyro_limit
         )
+        quiet_now = packet.board_stationary or computed_quiet
         # Debounce entry into stillness, but leave it immediately so gestures are not swallowed.
         self.stationary_count = min(60, self.stationary_count + 1) if quiet_now else 0
-        self.stationary = quiet_now if board_calibrated else self.stationary_count >= 18
+        self.stationary = True if packet.board_stationary else self.stationary_count >= 18
 
-        # Zero-angular-rate update: slowly follow temperature-dependent bias while still.
-        if self.stationary and not board_calibrated:
+        # Zero-angular-rate update: track residual temperature drift whenever still.
+        if self.stationary:
             bias_alpha = 0.004
             for axis in "xyz":
                 self.offset[axis] = (1 - bias_alpha) * self.offset[axis] + bias_alpha * packet.gyro[axis]
                 corrected[axis] = packet.gyro[axis] - self.offset[axis]
 
-        aligned = (
-            dict(corrected)
-            if board_calibrated
-            else {
-                axis: 0.0 if abs(corrected[axis]) <= self.deadzone[axis] else corrected[axis]
-                for axis in "xyz"
-            }
-        )
+        aligned = {
+            axis: 0.0 if abs(corrected[axis]) <= self.deadzone[axis] else corrected[axis]
+            for axis in "xyz"
+        }
         if self.stationary:
             aligned = {axis: 0.0 for axis in "xyz"}
 
         accel_roll, accel_pitch = _accel_angles(accel)
         if not self.initialized:
             self._set_pose(accel_roll, accel_pitch)
+            self._prev_aligned = dict(aligned)
             self.zero_roll, self.zero_pitch = accel_roll, accel_pitch
             self.initialized = True
         elif dt:
-            self._integrate(accel, aligned, dt, accel_is_gravity)
+            rate = {
+                axis: 0.5 * (self._prev_aligned[axis] + aligned[axis])
+                for axis in "xyz"
+            }
+            self._prev_aligned = dict(aligned)
+            self._integrate(accel, rate, dt, accel_is_gravity)
 
         return {
             "gyro_aligned": {axis: round(aligned[axis], 5) for axis in "xyz"},
