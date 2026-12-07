@@ -148,3 +148,71 @@ def test_demo_source_runs_in_lifespan():
 
         time.sleep(0.3)
         assert {"LEFT", "RIGHT"} <= set(client.get("/api/status").json()["boards"])
+
+
+# ---- Madgwick -------------------------------------------------------------
+
+from solve_toy.madgwick import MadgwickMotionFilter  # noqa: E402
+
+G = 9.80665
+
+
+def _roll_packets(rate: float, seconds: float, start=0.0):
+    steps = int(seconds * 100)
+    return [
+        make_packet(
+            (0, G * math.sin(start + rate * i / 100), G * math.cos(start + rate * i / 100)),
+            (rate, 0, 0),
+            1000 + i * 10,
+            calibrated_on_board=True,
+        )
+        for i in range(steps + 1)
+    ]
+
+
+@pytest.mark.parametrize("cls", [PythonMotionFilter, MadgwickMotionFilter])
+def test_filters_track_roll_rotation(cls):
+    flt = cls()
+    for packet in _roll_packets(1.0, 1.0):
+        out = flt.process(packet)
+    assert out["orientation"]["roll"] == pytest.approx(math.degrees(1.0), abs=4)
+    assert abs(out["orientation"]["pitch"]) < 3
+
+
+def test_madgwick_converges_to_static_tilt():
+    flt = MadgwickMotionFilter()
+    tilt = math.radians(30)
+    for i in range(410):
+        angle = 0.0 if i < 10 else tilt  # start flat, then tilt 30 deg
+        out = flt.process(
+            make_packet((0, G * math.sin(angle), G * math.cos(angle)), (0, 0, 0), 1000 + i * 10,
+                calibrated_on_board=True, board_stationary=True,
+            )
+        )
+    assert out["orientation"]["roll"] == pytest.approx(30, abs=1.0)
+
+
+def test_madgwick_zero_pose_and_calibration_work():
+    flt = MadgwickMotionFilter()
+    rest = [make_packet((0, 2.0, 9.6), (0, 0, 0), 1000 + i * 10) for i in range(150)]
+    for packet in rest:
+        flt.process(packet)
+    flt.manual_calibrate(rest)
+    out = flt.process(make_packet((0, 2.0, 9.6), (0, 0, 0), 3000))
+    assert abs(out["orientation"]["roll"]) < 1
+    assert out["orientation"]["yaw"] == 0
+
+
+def test_madgwick_yaw_integrates_and_is_unwrapped():
+    flt = MadgwickMotionFilter()
+    for i in range(500):  # 5 s at 1 rad/s -> ~286 deg, beyond +/-180
+        out = flt.process(make_packet((0, 0, G), (0, 0, 1.0), 1000 + i * 10, calibrated_on_board=True))
+    assert out["orientation"]["yaw"] == pytest.approx(math.degrees(4.99), abs=6)
+
+
+def test_factory_selects_algorithm(monkeypatch):
+    assert isinstance(create_filter(algorithm="madgwick"), MadgwickMotionFilter)
+    monkeypatch.setenv("SOLVE_TOY_FILTER", "madgwick")
+    assert isinstance(create_filter(), MadgwickMotionFilter)
+    with pytest.raises(ValueError):
+        create_filter(algorithm="kalman")

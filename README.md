@@ -92,3 +92,14 @@ python -m pip install rust/dist/solve_toy_core-0.1.0-cp310-abi3-win_amd64.whl
 ```
 
 확장이 없어도 앱은 Python 구현으로 그대로 동작합니다. `tests/test_core.py`가 두 구현의 출력이 같은지 비교합니다.
+
+## 필터 선택
+
+기본은 보완 필터(complementary)입니다. Madgwick 필터를 쓰려면 환경 변수를 설정합니다.
+
+```powershell
+$env:SOLVE_TOY_FILTER = "madgwick"
+python app.py
+```
+
+Madgwick는 `solve_toy/madgwick.py`에 Python 구현만 있습니다. 편향 추정, 정지 감지, 보정 로직은 보완 필터와 공유하고 자세 갱신만 쿼터니언으로 바꿨습니다. Rust 가속은 보완 필터에만 적용됩니다.

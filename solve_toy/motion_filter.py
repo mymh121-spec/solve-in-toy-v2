@@ -85,9 +85,7 @@ class PythonMotionFilter:
         rolls, pitches = zip(*(_accel_angles(item.accel) for item in samples))
         self.zero_roll = statistics.median(rolls)
         self.zero_pitch = statistics.median(pitches)
-        self.roll = self.zero_roll
-        self.pitch = self.zero_pitch
-        self.yaw = 0.0
+        self._set_pose(self.zero_roll, self.zero_pitch)
         self.initialized = True
         self.calibrated = True
         self.auto_calibrated = automatic
@@ -125,9 +123,7 @@ class PythonMotionFilter:
             for axis in "xyz"
         }
         reference_roll, reference_pitch = _accel_angles(reference_accel)
-        self.roll = reference_roll
-        self.pitch = reference_pitch
-        self.yaw = 0.0
+        self._set_pose(reference_roll, reference_pitch)
         self.zero_roll = reference_roll
         self.zero_pitch = reference_pitch
         self.initialized = True
@@ -137,6 +133,28 @@ class PythonMotionFilter:
             "pitch": round(math.degrees(reference_pitch), 3),
             "yaw": 0.0,
         }
+
+    def _set_pose(self, roll: float, pitch: float) -> None:
+        """Reset the tracked pose to the given tilt with zero yaw."""
+        self.roll = roll
+        self.pitch = pitch
+        self.yaw = 0.0
+
+    def _integrate(
+        self, accel: Vec3, aligned: dict[str, float], dt: float, accel_is_gravity: bool
+    ) -> None:
+        """Advance the orientation by one step (complementary filter)."""
+        accel_roll, accel_pitch = _accel_angles(accel)
+        self.roll += aligned["x"] * dt
+        self.pitch += aligned["y"] * dt
+        # Accelerometer corrects roll/pitch drift only when its magnitude resembles gravity.
+        if accel_is_gravity:
+            correction = 0.035 if self.stationary else 0.012
+            self.roll = _blend_angle(self.roll, accel_roll, correction)
+            self.pitch = _blend_angle(self.pitch, accel_pitch, correction)
+        # A 6-DoF IMU has no absolute yaw reference; freeze yaw while stationary.
+        if not self.stationary:
+            self.yaw += aligned["z"] * dt
 
     def process(self, packet: SensorPacket) -> dict[str, Any]:
         board_calibrated = packet.calibrated_on_board
@@ -197,20 +215,11 @@ class PythonMotionFilter:
 
         accel_roll, accel_pitch = _accel_angles(accel)
         if not self.initialized:
-            self.roll, self.pitch = accel_roll, accel_pitch
+            self._set_pose(accel_roll, accel_pitch)
             self.zero_roll, self.zero_pitch = accel_roll, accel_pitch
             self.initialized = True
         elif dt:
-            self.roll += aligned["x"] * dt
-            self.pitch += aligned["y"] * dt
-            # Accelerometer corrects roll/pitch drift only when its magnitude resembles gravity.
-            if accel_is_gravity:
-                correction = 0.035 if self.stationary else 0.012
-                self.roll = _blend_angle(self.roll, accel_roll, correction)
-                self.pitch = _blend_angle(self.pitch, accel_pitch, correction)
-            # A 6-DoF IMU has no absolute yaw reference; freeze yaw while stationary.
-            if not self.stationary:
-                self.yaw += aligned["z"] * dt
+            self._integrate(accel, aligned, dt, accel_is_gravity)
 
         return {
             "gyro_aligned": {axis: round(aligned[axis], 5) for axis in "xyz"},
