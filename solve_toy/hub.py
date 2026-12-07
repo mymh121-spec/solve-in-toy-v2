@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from fastapi import WebSocket
 
+from .conductor import ConductingAnalyzer
 from .filters import ALGORITHMS, create_filter
 from .models import SensorPacket
 from .motion_filter import OrientationFilter
@@ -105,6 +106,7 @@ class SensorHub:
         factory = filter_factory or (lambda: create_filter(algorithm=self.algorithm))
         self.filters: dict[str, OrientationFilter] = defaultdict(factory)
         self.assists: dict[str, YawAssist] = defaultdict(YawAssist)
+        self.conductors: dict[str, ConductingAnalyzer] = defaultdict(ConductingAnalyzer)
         self.assist_config = assist_config or YawAssistConfig()
         self.shortcut = shortcut_engine or ShortcutEngine()
         self._command_broadcaster: Callable[[str], list[str]] | None = None
@@ -175,14 +177,18 @@ class SensorHub:
             self.assist_config,
         )
         filtered["orientation"] = {**filtered["orientation"], "yaw": assisted_yaw}
+        beat = self.conductors[board].observe(packet, filtered["gyro_aligned"])
         output = {
             **packet.to_dict(),
             "source": source,
             **filtered,
             "yaw_assist": yaw_health,
+            "conducting": self.conductors[board].snapshot(),
         }
         self.latest[board] = output
         self._broadcast(output)
+        if beat is not None:
+            self._broadcast({"type": "conducting_beat", "board": board, **beat.as_dict()})
 
         events, commands = self.shortcut.observe(
             board, dict(packet.extra), filtered["gyro_aligned"], packet.received_at

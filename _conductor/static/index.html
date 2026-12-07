@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#05070c">
+  <meta name="description" content="6축 IMU 및 마우스 지휘로 실시간 BPM과 강약을 제어하는 WebGL 3D 오케스트라 지휘봉">
+  <title>Orchestra Conductor 3D Asset</title>
+  <link rel="stylesheet" href="/conductor/static/styles.css">
+  <link rel="stylesheet" href="/static/navigation.css">
+  <link rel="stylesheet" href="/static/experience-light.css?v=1">
+</head>
+<body>
+  <nav class="motion-nav" aria-label="모션 페이지">
+    <a class="brand" href="/">NU MOTION</a>
+    <div>
+      <a href="/">대시보드</a>
+      <a href="/lightsaber">광선검</a>
+      <a href="/tennis">테니스</a>
+      <a href="/gun">총</a>
+      <a href="/fishing">낚싯대</a>
+      <a class="active" href="/conductor">지휘봉</a>
+    </div>
+  </nav>
+
+  <div class="fallback-baton" aria-hidden="true">
+    <i class="fallback-cork"></i><i class="fallback-ferrule"></i><i class="fallback-shaft"></i>
+  </div>
+
+  <canvas id="viewport" aria-label="3D 오케스트라 지휘봉 및 무대"></canvas>
+
+  <section class="podium-panel" aria-label="오케스트라 지휘 콘솔">
+    <div class="podium-header">
+      <div>
+        <p class="podium-eyebrow">6-DOF MAESTRO · YAW-FREE BEAT ENGINE</p>
+        <strong id="pieceTitle">베토벤 · 환희의 송가</strong>
+      </div>
+      <button id="audioToggle" type="button" class="audio-btn">사운드 켜기</button>
+    </div>
+
+    <div class="podium-metrics">
+      <div class="podium-stat">
+        <span>TEMPO</span>
+        <b id="bpmReadout">104 <small>BPM</small></b>
+      </div>
+      <div class="podium-stat">
+        <span>DYNAMICS</span>
+        <b id="dynReadout" data-dyn="mf">mf</b>
+      </div>
+      <div class="podium-stat">
+        <span>SECTION CUE</span>
+        <b id="cueReadout">전체 (Tutti)</b>
+      </div>
+    </div>
+
+    <div class="beat-strip" aria-label="4분의 4박자 표시">
+      <span class="beat-dot active" data-beat="1">1</span>
+      <span class="beat-dot" data-beat="2">2</span>
+      <span class="beat-dot" data-beat="3">3</span>
+      <span class="beat-dot" data-beat="4">4</span>
+    </div>
+
+    <div class="podium-controls">
+      <select id="pieceSelect" aria-label="연주곡 선택">
+        <option value="ode">베토벤 교향곡 9번 · 환희의 송가</option>
+        <option value="newworld">드보르자크 교향곡 9번 · 신세계 4악장</option>
+        <option value="canon">파헬벨 · 캐논 변주곡</option>
+      </select>
+      <button id="autoMaestroBtn" type="button" class="maestro-btn" aria-pressed="false">자동 지휘 시연</button>
+    </div>
+    <p id="conductHint" class="podium-hint">보드가 없어도 화면 위에서 마우스를 위아래로 흔들면 박자·속도·음량이 실시간으로 연주됩니다.</p>
+  </section>
+
+  <aside id="shortcutModeOverlay" class="shortcut-mode-overlay" aria-live="polite" hidden>
+    <p>SHORTCUT MODE</p>
+    <strong data-shortcut-boards>키보드 입력 모드</strong>
+    <img src="/static/keyboard-shortcut.png" alt="단축키 모드를 나타내는 검은색 키보드">
+  </aside>
+  <noscript>이 3D 에셋을 보려면 JavaScript를 활성화해 주세요.</noscript>
+  <script type="module" src="/conductor/static/app.js?v=1"></script>
+</body>
+</html>

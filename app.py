@@ -32,6 +32,8 @@ EXPERIENCE_STATIC = {
     "gun": ROOT / "_gun" / "static",
     "fishing": ROOT / "_fishing_rod" / "static",
     "fishing-rod": ROOT / "_fishing_rod" / "static",
+    "conductor": ROOT / "_conductor" / "static",
+    "orchestra": ROOT / "_conductor" / "static",
 }
 ALLOWED_BAUDRATES = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600}
 ALLOWED_COMMANDS = {

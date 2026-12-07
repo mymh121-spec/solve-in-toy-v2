@@ -602,3 +602,78 @@ def test_serial_manager_auto_reconnects_after_mid_session_drop(monkeypatch):
     assert attempts["count"] >= 3
     assert snap["status"] == "connected"
     assert hub.stats["LEFT"].received >= 2
+
+
+# ---- 5th Experience: Orchestra Conductor (yaw-drift-invariant 6-axis beats) --
+
+from solve_toy.conductor import ConductingAnalyzer, dynamics_from_energy  # noqa: E402
+
+
+def _simulate_conducting_strokes(period_ms: int, amplitude: float, gz_bias: float = 0.0, n_beats: int = 6):
+    """Generate sinusoidal down-up baton strokes at exact period_ms intervals."""
+    analyzer = ConductingAnalyzer(beats_per_bar=4, initial_bpm=100.0)
+    beats = []
+    total_ms = period_ms * n_beats
+    for t in range(0, total_ms, 10):
+        phase = (t % period_ms) / period_ms * (2 * math.pi)
+        # Positive gy (downstroke) followed by zero-crossing into negative gy (upstroke)
+        gy = amplitude * math.sin(phase)
+        gz = gz_bias * math.sin(phase)
+        pkt = SensorPacket("RIGHT", t // 10, 1000 + t, 1000 + t, Vec3(0, 0, G), Vec3(0, gy, gz))
+        evt = analyzer.observe(pkt)
+        if evt is not None:
+            beats.append(evt)
+    return analyzer, beats
+
+
+def test_conducting_extracts_bpm_at_60_and_120_bpm():
+    _, beats_120 = _simulate_conducting_strokes(period_ms=500, amplitude=2.5, n_beats=7)
+    assert len(beats_120) >= 6
+    assert beats_120[-1].bpm == pytest.approx(120.0, abs=3.0)
+    assert [b.beat_in_bar for b in beats_120[:4]] == [1, 2, 3, 4]
+
+    _, beats_75 = _simulate_conducting_strokes(period_ms=800, amplitude=2.5, n_beats=7)
+    assert beats_75[-1].bpm == pytest.approx(75.0, abs=3.0)
+
+
+def test_conducting_dynamics_and_section_cues_scale_with_stroke():
+    _, soft = _simulate_conducting_strokes(period_ms=600, amplitude=1.3, gz_bias=0.0, n_beats=3)
+    _, loud_strings = _simulate_conducting_strokes(period_ms=600, amplitude=5.5, gz_bias=2.4, n_beats=3)
+    _, loud_brass = _simulate_conducting_strokes(period_ms=600, amplitude=4.2, gz_bias=-2.2, n_beats=3)
+
+    assert soft[-1].dynamics in ("p", "mp") and soft[-1].cue == "tutti"
+    assert loud_strings[-1].dynamics == "ff" and loud_strings[-1].cue == "strings"
+    assert loud_brass[-1].dynamics in ("f", "ff") and loud_brass[-1].cue == "brass"
+    assert dynamics_from_energy(0.4)[0] == "pp"
+
+
+def test_conductor_route_and_websocket_beat_broadcast():
+    client = TestClient(create_app())
+    assert client.get("/conductor").status_code == 200
+    assert client.get("/orchestra").status_code == 200
+    assert client.get("/conductor/static/app.js").status_code == 200
+    assert client.get("/conductor/static/synth.js").status_code == 200
+
+    with client.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        saw_beat = False
+        for step in range(45):
+            gy = 3.2 * math.sin(step / 20 * math.pi)
+            client.post(
+                "/api/sensor",
+                json={
+                    "board": "RIGHT",
+                    "seq": step,
+                    "timestamp_ms": 1000 + step * 10,
+                    "calibrated_on_board": True,
+                    "accel": {"x": 0, "y": 0, "z": 9.80665},
+                    "gyro": {"x": 0, "y": gy, "z": 0},
+                },
+            )
+        # Drain queued WS messages and confirm conducting_beat was emitted
+        for _ in range(46):
+            msg = ws.receive_json()
+            if msg.get("type") == "conducting_beat":
+                saw_beat = True
+                break
+        assert saw_beat is True

@@ -14,6 +14,7 @@ NU40 보드 두 대와 6축 IMU 두 대를 위한 양손형 모션 대시보드�
 - `_tennis_racket`: IMU 테니스 라켓 에셋
 - `_gun`: IMU 블래스터 에셋
 - `_fishing_rod`: IMU 낚싯대 에셋
+- `_conductor`: 6축 IMU 및 마우스 지휘 기반 3D 오케스트라 지휘봉 & Web Audio 신시사이저 (`solve_toy/conductor.py`)
 
 각 3D 에셋은 외부 모델 파일을 불러오지 않고 JavaScript 도형으로 생성됩니다.
 로컬 Three.js 파일을 함께 포함하므로 에셋 표시에는 인터넷 연결이 필요하지 않습니다.
@@ -60,6 +61,7 @@ python app.py --demo
 | 테니스 라켓 | `http://127.0.0.1:8000/tennis` |
 | 총 | `http://127.0.0.1:8000/gun` |
 | 낚싯대 | `http://127.0.0.1:8000/fishing` |
+| 오케스트라 지휘봉 | `http://127.0.0.1:8000/conductor` |
 
 `app.py`는 `andrew.ino`가 보내는 g 및 deg/s 값을 대시보드 내부 표준인 m/s² 및
 rad/s로 변환합니다. 기존 `board/accel/gyro` JSON과 CSV 형식도 계속 지원합니다.
