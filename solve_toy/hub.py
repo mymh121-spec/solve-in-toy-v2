@@ -5,29 +5,31 @@ from __future__ import annotations
 import json
 import time
 from collections import defaultdict, deque
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import WebSocket
 
-from .motion_filter import MotionFilter
+from .filters import create_filter
+from .models import SensorPacket
+from .motion_filter import OrientationFilter
 
 
 class SensorHub:
-    def __init__(self) -> None:
+    def __init__(self, filter_factory: Callable[[], OrientationFilter] = create_filter) -> None:
         self.clients: set[WebSocket] = set()
         self.latest: dict[str, dict[str, Any]] = {}
-        self.samples: dict[str, deque[dict[str, Any]]] = defaultdict(lambda: deque(maxlen=250))
-        self.filters: dict[str, MotionFilter] = defaultdict(MotionFilter)
+        self.samples: dict[str, deque[SensorPacket]] = defaultdict(lambda: deque(maxlen=250))
+        self.filters: dict[str, OrientationFilter] = defaultdict(filter_factory)
         self.sources: dict[str, str] = {}
         self.bad_lines = 0
 
-    async def publish(self, packet: dict[str, Any], source: str) -> None:
-        board = packet["board"]
+    async def publish(self, packet: SensorPacket, source: str) -> None:
+        board = packet.board
         self.samples[board].append(packet)
         self.sources[board] = source
         filtered = self.filters[board].process(packet)
         output = {
-            **packet,
+            **packet.to_dict(),
             "source": source,
             **filtered,
         }

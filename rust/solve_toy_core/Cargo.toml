@@ -1,0 +1,16 @@
+[package]
+name = "solve_toy_core"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the Solve in Toy orientation filter"
+
+[lib]
+name = "solve_toy_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28", features = ["extension-module", "abi3-py310"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -7,6 +7,10 @@ import math
 import time
 from typing import Any
 
+from .models import SensorPacket, Vec3
+
+G_TO_MS2 = 9.80665
+
 
 def _number(value: Any) -> float:
     number = float(value)
@@ -15,79 +19,91 @@ def _number(value: Any) -> float:
     return round(number, 4)
 
 
-def normalize_packet(value: Any) -> dict[str, Any]:
-    """Validate and normalize one sensor packet."""
-    if not isinstance(value, dict):
-        raise ValueError("packet must be an object")
+def _vec(x: Any, y: Any, z: Any) -> Vec3:
+    return Vec3(_number(x), _number(y), _number(z))
 
-    # andrew.ino uses hand/device_id plus g and deg/s values, while the
-    # original dashboard protocol uses board plus m/s^2 and rad/s values.
-    # Normalize both formats here so every page receives one stable schema.
+
+def _resolve_board(value: dict[str, Any]) -> str:
     board = str(value.get("board", value.get("board_id", ""))).strip().upper()
-    hand = str(value.get("hand", "")).strip().upper()
-    device_id = str(value.get("device_id", "")).strip().lower()
     if not board:
+        # andrew.ino identifies the side via hand/device_id instead of board.
+        hand = str(value.get("hand", "")).strip().upper()
+        device_id = str(value.get("device_id", "")).strip().lower()
         if hand in {"L", "LEFT"} or device_id.endswith("-left"):
             board = "LEFT"
         elif hand in {"R", "RIGHT"} or device_id.endswith("-right"):
             board = "RIGHT"
     if not board or len(board) > 24:
         raise ValueError("invalid board")
+    return board
 
-    imu = value.get("imu")
-    if value.get("type") == "imu" and isinstance(imu, dict):
-        accel = {
-            "x": _number(float(imu["ax_g"]) * 9.80665),
-            "y": _number(float(imu["ay_g"]) * 9.80665),
-            "z": _number(float(imu["az_g"]) * 9.80665),
-        }
-        gyro = {
-            "x": _number(math.radians(float(imu["gx_dps"]))),
-            "y": _number(math.radians(float(imu["gy_dps"]))),
-            "z": _number(math.radians(float(imu["gz_dps"]))),
-        }
-        calibration = str(value.get("calibration", "")).strip().lower()
-        return {
-            "type": "sensor",
-            "board": board,
-            "seq": int(value.get("seq", 0)),
-            "timestamp_ms": int(value.get("ts_ms", value.get("timestamp_ms", 0))),
-            "received_at": round(time.time() * 1000),
-            "accel": accel,
-            "gyro": gyro,
-            "board_calibration_capable": True,
-            "calibrated_on_board": calibration == "ready",
-            "board_stationary": bool(value.get("stationary", False)),
+
+def _from_firmware(value: dict[str, Any], board: str, imu: dict[str, Any]) -> SensorPacket:
+    """andrew.ino format: g and deg/s units, converted to m/s^2 and rad/s."""
+    calibration = str(value.get("calibration", "")).strip().lower()
+    return SensorPacket(
+        board=board,
+        seq=int(value.get("seq", 0)),
+        timestamp_ms=int(value.get("ts_ms", value.get("timestamp_ms", 0))),
+        received_at=round(time.time() * 1000),
+        accel=_vec(
+            float(imu["ax_g"]) * G_TO_MS2,
+            float(imu["ay_g"]) * G_TO_MS2,
+            float(imu["az_g"]) * G_TO_MS2,
+        ),
+        gyro=_vec(
+            math.radians(float(imu["gx_dps"])),
+            math.radians(float(imu["gy_dps"])),
+            math.radians(float(imu["gz_dps"])),
+        ),
+        board_calibration_capable=True,
+        calibrated_on_board=calibration == "ready",
+        board_stationary=bool(value.get("stationary", False)),
+        extra={
             "mode_id": str(value.get("mode_id", "raw")),
             "zero_valid": bool(value.get("zero_valid", False)),
             "firmware_calibration": calibration or "unknown",
-            "device_id": device_id,
-        }
+            "device_id": str(value.get("device_id", "")).strip().lower(),
+        },
+    )
 
+
+def _from_legacy(value: dict[str, Any], board: str) -> SensorPacket:
+    """Original dashboard format: board plus m/s^2 and rad/s values."""
     accel = value.get("accel", {})
     gyro = value.get("gyro", {})
     if not isinstance(accel, dict) or not isinstance(gyro, dict):
         raise ValueError("accel and gyro must be objects")
-
-    packet = {
-        "type": "sensor",
-        "board": board,
-        "seq": int(value.get("seq", 0)),
-        "timestamp_ms": int(value.get("timestamp_ms", 0)),
-        "received_at": round(time.time() * 1000),
-        "accel": {axis: _number(accel[axis]) for axis in "xyz"},
-        "gyro": {axis: _number(gyro[axis]) for axis in "xyz"},
-        "board_calibration_capable": "calibrated_on_board" in value,
-        "calibrated_on_board": bool(value.get("calibrated_on_board", False)),
-        "board_stationary": bool(value.get("stationary", False)),
-    }
+    extra: dict[str, Any] = {}
     raw_gyro = value.get("gyro_raw")
     if isinstance(raw_gyro, dict) and all(axis in raw_gyro for axis in "xyz"):
-        packet["gyro_raw"] = {axis: _number(raw_gyro[axis]) for axis in "xyz"}
-    return packet
+        extra["gyro_raw"] = {axis: _number(raw_gyro[axis]) for axis in "xyz"}
+    return SensorPacket(
+        board=board,
+        seq=int(value.get("seq", 0)),
+        timestamp_ms=int(value.get("timestamp_ms", 0)),
+        received_at=round(time.time() * 1000),
+        accel=_vec(accel["x"], accel["y"], accel["z"]),
+        gyro=_vec(gyro["x"], gyro["y"], gyro["z"]),
+        board_calibration_capable="calibrated_on_board" in value,
+        calibrated_on_board=bool(value.get("calibrated_on_board", False)),
+        board_stationary=bool(value.get("stationary", False)),
+        extra=extra,
+    )
 
 
-def parse_sensor_line(line: str) -> dict[str, Any]:
+def normalize_packet(value: Any) -> SensorPacket:
+    """Validate and normalize one sensor packet from either wire format."""
+    if not isinstance(value, dict):
+        raise ValueError("packet must be an object")
+    board = _resolve_board(value)
+    imu = value.get("imu")
+    if value.get("type") == "imu" and isinstance(imu, dict):
+        return _from_firmware(value, board, imu)
+    return _from_legacy(value, board)
+
+
+def parse_sensor_line(line: str) -> SensorPacket:
     """Parse NDJSON or the legacy BOARD,ax,ay,az,gx,gy,gz CSV format."""
     text = line.strip()
     if not text:

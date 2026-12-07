@@ -72,3 +72,23 @@ rad/s로 변환합니다. 기존 `board/accel/gyro` JSON과 CSV 형식도 계속
 
 Arduino IDE의 시리얼 모니터가 COM 포트를 사용 중이면 대시보드에서 연결할 수 없으므로
 시리얼 모니터를 먼저 닫아야 합니다.
+
+
+## 구조와 Rust 가속
+
+- `solve_toy/models.py`: 불변 값 객체 (`Vec3`, `SensorPacket`)
+- `solve_toy/motion_filter.py`: `OrientationFilter` 인터페이스와 순수 Python 구현
+- `solve_toy/rust_filter.py`, `rust/solve_toy_core`: 같은 필터의 Rust(PyO3) 구현
+- `solve_toy/filters.py`: `create_filter()`가 Rust 확장이 설치돼 있으면 Rust를, 아니면 Python을 선택합니다. `SOLVE_TOY_NO_RUST=1`이면 Python을 강제합니다.
+- `solve_toy/sources.py`: `SensorSource` 인터페이스와 `DemoSource`
+- `app.py`의 `create_app()`은 앱마다 독립된 hub와 시리얼 관리자를 만듭니다.
+
+Rust 확장 빌드(선택, Rust 툴체인 필요):
+
+```powershell
+python -m pip install maturin
+python -m maturin build --release -m rust/solve_toy_core/Cargo.toml -o rust/dist
+python -m pip install rust/dist/solve_toy_core-0.1.0-cp310-abi3-win_amd64.whl
+```
+
+확장이 없어도 앱은 Python 구현으로 그대로 동작합니다. `tests/test_core.py`가 두 구현의 출력이 같은지 비교합니다.

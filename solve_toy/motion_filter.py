@@ -5,10 +5,22 @@ from __future__ import annotations
 import math
 import statistics
 from collections import deque
-from typing import Any
+from typing import Any, Protocol, Sequence
+
+from .models import SensorPacket, Vec3
 
 
-def _accel_angles(accel: dict[str, float]) -> tuple[float, float]:
+class OrientationFilter(Protocol):
+    """Contract every orientation backend (Python, Rust, ...) must satisfy."""
+
+    def process(self, packet: SensorPacket) -> dict[str, Any]: ...
+
+    def manual_calibrate(self, samples: Sequence[SensorPacket]) -> dict[str, Any]: ...
+
+    def zero_pose(self, samples: Sequence[SensorPacket]) -> dict[str, float]: ...
+
+
+def _accel_angles(accel: Vec3) -> tuple[float, float]:
     """Return accelerometer roll/pitch in radians."""
     roll = math.atan2(accel["y"], accel["z"])
     pitch = math.atan2(-accel["x"], math.hypot(accel["y"], accel["z"]))
@@ -21,7 +33,7 @@ def _blend_angle(current: float, target: float, target_weight: float) -> float:
     return current + delta * target_weight
 
 
-class MotionFilter:
+class PythonMotionFilter:
     """Stationary-aware gyro bias estimator and 6-DoF complementary filter."""
 
     GRAVITY = 9.80665
@@ -41,8 +53,7 @@ class MotionFilter:
         self.zero_roll = 0.0
         self.zero_pitch = 0.0
         self.initialized = False
-        self.gyro_window: deque[dict[str, float]] = deque(maxlen=120)
-        self.accel_window: deque[dict[str, float]] = deque(maxlen=120)
+        self.packet_window: deque[SensorPacket] = deque(maxlen=120)
 
     @staticmethod
     def _robust_noise(values: list[float]) -> float:
@@ -51,27 +62,27 @@ class MotionFilter:
         return max(0.001, mad * 1.4826)
 
     @staticmethod
-    def _stable_window(samples: list[dict[str, Any]]) -> bool:
+    def _stable_window(samples: Sequence[SensorPacket]) -> bool:
         if len(samples) < 40:
             return False
-        accel_norms = [math.sqrt(sum(item["accel"][axis] ** 2 for axis in "xyz")) for item in samples]
-        if abs(statistics.median(accel_norms) - MotionFilter.GRAVITY) > 1.1:
+        accel_norms = [math.sqrt(sum(item.accel[axis] ** 2 for axis in "xyz")) for item in samples]
+        if abs(statistics.median(accel_norms) - PythonMotionFilter.GRAVITY) > 1.1:
             return False
         if statistics.pstdev(accel_norms) > 0.28:
             return False
         return all(
-            statistics.pstdev([item["gyro"][axis] for item in samples]) < 0.028
+            statistics.pstdev([item.gyro[axis] for item in samples]) < 0.028
             for axis in "xyz"
         )
 
-    def _apply_calibration(self, samples: list[dict[str, Any]], automatic: bool) -> None:
+    def _apply_calibration(self, samples: Sequence[SensorPacket], automatic: bool) -> None:
         for axis in "xyz":
-            values = [item["gyro"][axis] for item in samples]
+            values = [item.gyro[axis] for item in samples]
             self.offset[axis] = statistics.median(values)
             self.noise[axis] = self._robust_noise(values)
             self.deadzone[axis] = min(0.05, max(0.008, self.noise[axis] * 3.5))
 
-        rolls, pitches = zip(*(_accel_angles(item["accel"]) for item in samples))
+        rolls, pitches = zip(*(_accel_angles(item.accel) for item in samples))
         self.zero_roll = statistics.median(rolls)
         self.zero_pitch = statistics.median(pitches)
         self.roll = self.zero_roll
@@ -83,7 +94,7 @@ class MotionFilter:
         self.stationary = True
         self.stationary_count = 30
 
-    def manual_calibrate(self, samples: list[dict[str, Any]]) -> dict[str, Any]:
+    def manual_calibrate(self, samples: Sequence[SensorPacket]) -> dict[str, Any]:
         window = samples[-120:]
         if len(window) < 40:
             raise ValueError("정렬하려면 해당 센서를 1초 이상 연결해 주세요.")
@@ -100,7 +111,7 @@ class MotionFilter:
             },
         }
 
-    def zero_pose(self, samples: list[dict[str, Any]]) -> dict[str, float]:
+    def zero_pose(self, samples: Sequence[SensorPacket]) -> dict[str, float]:
         """Make the board's current stationary pose the displayed level (0 degrees)."""
         window = samples[-120:]
         if not window:
@@ -110,7 +121,7 @@ class MotionFilter:
         # reference. Gyro bias is calibrated on the board; this is the separate
         # pose/reference part of the same web calibration action.
         reference_accel = {
-            axis: statistics.median(item["accel"][axis] for item in window)
+            axis: statistics.median(item.accel[axis] for item in window)
             for axis in "xyz"
         }
         reference_roll, reference_pitch = _accel_angles(reference_accel)
@@ -127,40 +138,36 @@ class MotionFilter:
             "yaw": 0.0,
         }
 
-    def process(self, packet: dict[str, Any]) -> dict[str, Any]:
-        board_calibrated = packet.get("calibrated_on_board", False)
+    def process(self, packet: SensorPacket) -> dict[str, Any]:
+        board_calibrated = packet.calibrated_on_board
         if board_calibrated and not self.calibrated:
             self.offset = {axis: 0.0 for axis in "xyz"}
             self.deadzone = {axis: 0.0 for axis in "xyz"}
             self.calibrated = True
             self.auto_calibrated = False
 
-        self.gyro_window.append(packet["gyro"])
-        self.accel_window.append(packet["accel"])
+        self.packet_window.append(packet)
 
         # On first connection, learn a bias only after a quiet, gravity-consistent window.
-        if not board_calibrated and not self.calibrated and len(self.gyro_window) >= 100:
-            auto_samples = [
-                {"gyro": gyro, "accel": accel}
-                for gyro, accel in zip(self.gyro_window, self.accel_window)
-            ]
+        if not board_calibrated and not self.calibrated and len(self.packet_window) >= 100:
+            auto_samples = list(self.packet_window)
             if self._stable_window(auto_samples):
                 self._apply_calibration(auto_samples, automatic=True)
 
-        now = packet["received_at"]
+        now = packet.received_at
         dt = 0.0 if self.last_received_at is None else min(0.05, max(0.001, (now - self.last_received_at) / 1000))
         self.last_received_at = now
-        accel = packet["accel"]
+        accel = packet.accel
         accel_norm = math.sqrt(sum(accel[axis] ** 2 for axis in "xyz"))
         accel_is_gravity = abs(accel_norm - self.GRAVITY) < 0.75
 
         corrected = {
-            axis: packet["gyro"][axis] if board_calibrated else packet["gyro"][axis] - self.offset[axis]
+            axis: packet.gyro[axis] if board_calibrated else packet.gyro[axis] - self.offset[axis]
             for axis in "xyz"
         }
         gyro_limit = max(0.045, min(0.11, math.sqrt(sum(value ** 2 for value in self.noise.values())) * 4.5))
         quiet_now = (
-            packet.get("board_stationary", False)
+            packet.board_stationary
             if board_calibrated
             else self.calibrated
             and accel_is_gravity
@@ -174,8 +181,8 @@ class MotionFilter:
         if self.stationary and not board_calibrated:
             bias_alpha = 0.004
             for axis in "xyz":
-                self.offset[axis] = (1 - bias_alpha) * self.offset[axis] + bias_alpha * packet["gyro"][axis]
-                corrected[axis] = packet["gyro"][axis] - self.offset[axis]
+                self.offset[axis] = (1 - bias_alpha) * self.offset[axis] + bias_alpha * packet.gyro[axis]
+                corrected[axis] = packet.gyro[axis] - self.offset[axis]
 
         aligned = (
             dict(corrected)
