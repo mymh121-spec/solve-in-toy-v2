@@ -216,3 +216,66 @@ def test_factory_selects_algorithm(monkeypatch):
     assert isinstance(create_filter(), MadgwickMotionFilter)
     with pytest.raises(ValueError):
         create_filter(algorithm="kalman")
+
+
+# ---- link stats, client queues, remote guard, sensor token ----------------
+
+import asyncio  # noqa: E402
+
+from app import is_loopback  # noqa: E402
+from solve_toy.hub import BoardStats, ClientChannel  # noqa: E402
+
+
+def test_board_stats_counts_loss_and_restart():
+    stats = BoardStats()
+    for seq in (1, 2, 3, 6, 7, 1, 2):  # gap of 2 (4,5), then counter reset
+        stats.observe(seq)
+    assert stats.as_dict() == {"received": 7, "lost": 2, "restarts": 1}
+
+
+def test_status_reports_link_stats():
+    client = TestClient(create_app())
+    for seq in (0, 1, 4):
+        body = {"board": "L", "seq": seq, "accel": {"x": 0, "y": 0, "z": 9.8}, "gyro": {"x": 0, "y": 0, "z": 0}}
+        client.post("/api/sensor", json=body)
+    link = client.get("/api/status").json()["boards"]["L"]["link"]
+    assert link == {"received": 3, "lost": 2, "restarts": 0}
+
+
+def test_slow_client_drops_only_its_own_oldest_messages():
+    class StuckSocket:
+        async def send_text(self, _):
+            await asyncio.sleep(3600)
+
+    async def scenario():
+        channel = ClientChannel(StuckSocket(), max_queue=4)
+        channel.start()
+        for i in range(20):
+            channel.offer(str(i))  # must never block or raise
+        dropped = channel.dropped
+        await channel.close()
+        return dropped
+
+    assert asyncio.run(scenario()) >= 15
+
+
+def test_websocket_receives_published_packets():
+    client = TestClient(create_app())
+    with client.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["type"] == "snapshot"
+        client.post("/api/sensor", json={"board": "R", "accel": {"x": 0, "y": 0, "z": 9.8}, "gyro": {"x": 0, "y": 0, "z": 0}})
+        message = ws.receive_json()
+        assert message["board"] == "R" and "orientation" in message
+
+
+@pytest.mark.parametrize("host,expected", [("127.0.0.1", True), ("localhost", True), ("::1", True), ("0.0.0.0", False), ("192.168.0.5", False)])
+def test_is_loopback(host, expected):
+    assert is_loopback(host) is expected
+
+
+def test_sensor_token_enforced():
+    client = TestClient(create_app(sensor_token="s3cret"))
+    body = {"board": "L", "accel": {"x": 0, "y": 0, "z": 9.8}, "gyro": {"x": 0, "y": 0, "z": 0}}
+    assert client.post("/api/sensor", json=body).status_code == 401
+    assert client.post("/api/sensor", json=body, headers={"X-Sensor-Token": "bad"}).status_code == 401
+    assert client.post("/api/sensor", json=body, headers={"X-Sensor-Token": "s3cret"}).status_code == 200

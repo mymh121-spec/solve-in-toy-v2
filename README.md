@@ -107,3 +107,11 @@ Madgwick는 `solve_toy/madgwick.py`에 Python 구현만 있습니다. 편향 추
 ## 알려진 한계
 
 센서가 6축 IMU라서 yaw(z축 회전)는 절대 기준이 없고 시간이 지나면 드리프트가 생깁니다. 이는 하드웨어 한계이며, 관련 코드는 일부러 수정하지 않습니다. 자세한 지침은 [AGENTS.md](AGENTS.md)를 참고하세요. yaw가 틀어지면 영점 보정으로 기준을 다시 잡습니다.
+
+## 운영 메모
+
+- 기본 바인딩은 `127.0.0.1`입니다. 다른 주소(`--host 0.0.0.0` 등)는 인증이 없으므로 `--allow-remote`를 함께 줘야 시작됩니다.
+- Wi-Fi 보드의 `POST /api/sensor`는 `SOLVE_TOY_SENSOR_TOKEN` 환경 변수를 설정하면 `X-Sensor-Token` 헤더가 있어야 받습니다.
+- `GET /api/status`에 보드별 `link`(수신, 손실, 재시작 횟수)와 `ws_clients`, `ws_dropped`가 포함됩니다. 손실은 펌웨어 `seq`의 빈 구간으로 셉니다.
+- 대시보드의 WebSocket 클라이언트는 각자 제한된 큐를 가지며, 느린 클라이언트는 자기 메시지만 버립니다.
+- 테스트 환경은 `python -m pip install -r requirements-dev.txt`로 준비합니다. GitHub Actions(`.github/workflows/ci.yml`)가 Python 구현과 Rust 구현을 각각 테스트합니다.

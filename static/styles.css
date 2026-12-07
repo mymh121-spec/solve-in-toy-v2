@@ -80,3 +80,8 @@ footer { color: var(--muted); font: .7rem ui-monospace, monospace; padding: 18px
 #toast.show { transform: translateY(0); opacity: 1; }
 @media (max-width: 760px) { main { padding-top: 108px; } header { align-items: flex-start; } .experience-panel .section-heading { align-items: flex-start; flex-direction: column; } .experience-grid { grid-template-columns: 1fr; } .experience-card { min-height: 105px; } .shortcut-visual { grid-template-columns: 1fr; padding: 20px; } .shortcut-visual img { max-height: 170px; } .connection-panel { grid-template-columns: 1fr; } .connection-controls { justify-content: flex-start; } .connection-controls select { flex: 1 1 150px; } .board-grid { grid-template-columns: 1fr; } .toolbar { align-items: flex-start; flex-direction: column; } .toolbar button { width: 100%; } .card-body { grid-template-columns: 110px 1fr; padding: 18px 14px; } }
 @media (max-width: 480px) { header { flex-direction: column; } .card-body { grid-template-columns: 1fr; } .orientation { min-height: 110px; } }
+.yaw-notice { display: grid; gap: 4px; margin: 0 0 14px; padding: 14px 18px; border: 1px solid rgba(255,184,92,.45); border-radius: 14px; background: rgba(255,184,92,.08); font-size: .88rem; }
+.yaw-notice strong { color: #ffb85c; }
+.yaw-notice span { color: var(--muted); }
+.yaw-metric { border: 1px dashed rgba(255,184,92,.5); }
+.yaw-metric span { color: #ffb85c; }

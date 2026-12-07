@@ -100,10 +100,20 @@ function boardTemplate(id) {
       <div class="metric-group">
         <div><div class="metric-title">ACCEL · m/s²</div><div class="metrics">${metricCells("a")}</div></div>
         <div><div class="metric-title">GYRO · rad/s · ALIGNED</div><div class="metrics">${metricCells("g")}</div></div>
+        <div><div class="metric-title">POSE · deg</div><div class="metrics">${poseCells()}</div></div>
       </div>
     </div>
     <div class="card-actions"><span class="source">source: —</span><button type="button" data-align="${id}">보드 영점 보정</button></div>
   </article>`;
+}
+
+function poseCells() {
+  return [["roll", "ROLL"], ["pitch", "PITCH"], ["yaw", "YAW ⚠"]].map(([key, label]) =>
+    `<div class="metric${key === "yaw" ? " yaw-metric" : ""}"${key === "yaw" ? ` title="6축 IMU는 yaw 절대 기준이 없어 시간이 지나면 틀어집니다. 영점 보정으로 다시 맞추세요."` : ""}><span>${label}</span><b data-value="${key}">0.0</b></div>`).join("");
+}
+
+function wrapDegrees(value) {
+  return ((value + 180) % 360 + 360) % 360 - 180;
 }
 
 function metricCells(prefix) {
@@ -146,6 +156,10 @@ function setValue(card, key, value) {
   card.querySelector(`[data-value="${key}"]`).textContent = Number(value || 0).toFixed(3);
 }
 
+function setPose(card, key, value) {
+  card.querySelector(`[data-value="${key}"]`).textContent = Number(value || 0).toFixed(1);
+}
+
 function updateBoard(packet) {
   const state = ensureBoard(packet.board);
   const now = performance.now();
@@ -172,6 +186,9 @@ function updateBoard(packet) {
     state.yaw += gyro.z * dt * 57.2958;
   }
   const cube = state.card.querySelector(".sensor-cube");
+  setPose(state.card, "roll", state.roll);
+  setPose(state.card, "pitch", state.pitch);
+  setPose(state.card, "yaw", wrapDegrees(state.yaw));
   cube.style.transform = `rotateX(${DISPLAY_ZERO_TILT_DEG + state.pitch}deg) rotateY(${state.yaw}deg) rotateZ(${state.roll}deg)`;
   state.card.querySelector(".status-dot").classList.add("online");
   state.card.querySelector(".board-status span").textContent = packet.calibrated_on_board

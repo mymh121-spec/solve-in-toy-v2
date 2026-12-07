@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
+import os
+import secrets
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -58,7 +62,9 @@ async def _json_body(request: Request) -> dict[str, Any]:
     return body
 
 
-def create_app(demo: bool = False, hub: SensorHub | None = None) -> FastAPI:
+def create_app(
+    demo: bool = False, hub: SensorHub | None = None, sensor_token: str | None = None
+) -> FastAPI:
     """Build an app with its own hub, serial manager and optional demo source."""
     hub = hub or SensorHub()
     serial_manager = SerialManager(hub)
@@ -157,7 +163,15 @@ def create_app(demo: bool = False, hub: SensorHub | None = None) -> FastAPI:
 
     @app.post("/api/sensor")
     async def api_sensor(request: Request) -> dict[str, Any]:
-        """Wi-Fi boards can POST the same JSON packet to this endpoint."""
+        """Wi-Fi boards can POST the same JSON packet to this endpoint.
+
+        If SOLVE_TOY_SENSOR_TOKEN is set, boards must send it in X-Sensor-Token.
+        """
+        expected = sensor_token or os.environ.get("SOLVE_TOY_SENSOR_TOKEN")
+        if expected and not secrets.compare_digest(
+            request.headers.get("x-sensor-token", ""), expected
+        ):
+            raise HTTPException(status_code=401, detail="센서 토큰이 올바르지 않습니다.")
         try:
             packet = normalize_packet(await request.json())
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
@@ -175,7 +189,7 @@ def create_app(demo: bool = False, hub: SensorHub | None = None) -> FastAPI:
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.accept()
-        hub.clients.add(websocket)
+        channel = hub.connect(websocket)
         try:
             await websocket.send_json({"type": "snapshot", "boards": hub.latest})
             while True:
@@ -183,7 +197,7 @@ def create_app(demo: bool = False, hub: SensorHub | None = None) -> FastAPI:
         except WebSocketDisconnect:
             pass
         finally:
-            hub.clients.discard(websocket)
+            await hub.disconnect(channel)
 
     return app
 
@@ -193,7 +207,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="센서 없이 데모 데이터 생성")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--web-port", type=int, default=8000)
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="127.0.0.1 이외 주소에 바인딩하는 것을 허용 (인증이 없으므로 신뢰하는 네트워크에서만)",
+    )
     return parser
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 app = create_app()
@@ -202,4 +230,11 @@ if __name__ == "__main__":
     import uvicorn
 
     args = build_parser().parse_args()
+    if not is_loopback(args.host):
+        if not args.allow_remote:
+            sys.exit(
+                f"--host {args.host} 는 같은 네트워크의 누구나 시리얼 명령과 센서 입력에 접근하게 만듭니다. "
+                "의도한 것이면 --allow-remote 를 함께 지정하세요."
+            )
+        print("[경고] 외부 접근이 열려 있습니다. 대시보드 API에는 인증이 없습니다.")
     uvicorn.run(create_app(demo=args.demo), host=args.host, port=args.web_port)
