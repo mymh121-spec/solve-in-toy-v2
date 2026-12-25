@@ -44,3 +44,15 @@ body::after {
   .shortcut-mode-overlay { right: 12px; bottom: 12px; width: calc(100vw - 24px); }
   .shortcut-mode-overlay img { max-height: 125px; }
 }
+.drill {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  position: fixed; top: 84px; left: max(18px, calc(50% - 590px));
+  max-width: calc(100vw - 36px); z-index: 980; padding: 8px 12px;
+  background: #0d1b26ed; border-radius: 14px; color: #efffff;
+  font: 13px/1.4 system-ui, sans-serif; box-sizing: border-box;
+}
+.drill button { font: inherit; font-weight: 700; border: none; border-radius: 9px; padding: 8px 13px; background: #63e6d3; color: #0b2025; cursor: pointer; }
+.drill strong { font-variant-numeric: tabular-nums; color: #ffd166; }
+.drill-layer { pointer-events: none; position: fixed; inset-inline: 3%; z-index: 45; width: 94%; border-radius: 20px; outline: 1px dashed #39828b60; background: #89b5cb13; }
+.drill-layer[hidden] { display: none; }
+@media(max-width:580px) { .drill {top:70px;left:10px;max-width:calc(100vw - 20px);gap:5px;font-size:12px} }

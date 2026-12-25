@@ -37,18 +37,17 @@ function wrapDeg(value) {
   return ((Number(value || 0) + 180) % 360 + 360) % 360 - 180;
 }
 
+function online(board) {
+  return performance.now() - (seenAtMs.get(board) ?? -Infinity) < 2000;
+}
+
 export function resolveActiveBoard() {
   if (preferredHand === "RIGHT" || preferredHand === "LEFT") {
     return preferredHand;
   }
-  const now = performance.now();
-  const rightOnline = (now - (seenAtMs.get("RIGHT") || -1e9)) < 2000;
-  if (rightOnline) return "RIGHT";
-  const leftOnline = (now - (seenAtMs.get("LEFT") || -1e9)) < 2000;
-  if (leftOnline) return "LEFT";
-  if (latestPackets.has("RIGHT")) return "RIGHT";
-  if (latestPackets.has("LEFT")) return "LEFT";
-  return [...latestPackets.keys()][0] || "RIGHT";
+  if (online("RIGHT")) return "RIGHT";
+  if (online("LEFT")) return "LEFT";
+  return [...latestPackets.keys()].find(online) || "RIGHT";
 }
 
 function formatHandButtonText() {
@@ -61,7 +60,7 @@ function formatHandButtonText() {
 
 function renderShortcutOverlay() {
   const activeBoards = [...boardModes.entries()]
-    .filter(([, mode]) => mode === "shortcut")
+    .filter(([board, mode]) => mode === "shortcut" && online(board))
     .map(([board]) => board);
   const overlay = document.querySelector("#shortcutModeOverlay");
   if (!overlay) return;
@@ -102,7 +101,7 @@ function cyclePreferredHand() {
   refreshHandLabel();
   const active = resolveActiveBoard();
   const packet = latestPackets.get(active);
-  if (packet) {
+  if (packet && online(active)) {
     updateHudFromPacket(packet);
     handChangeListeners.forEach((fn) => fn(packet));
   }
@@ -143,6 +142,7 @@ function ensureYawHud() {
     if (event.repeat || event.ctrlKey || event.altKey || event.metaKey) return;
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (event.code === "Space" && tag === "BUTTON") return;
     if (event.code === "Space" || event.code === "KeyR") {
       event.preventDefault();
       triggerRecenter();
@@ -151,6 +151,11 @@ function ensureYawHud() {
       cyclePreferredHand();
     }
   });
+  // A lost board no longer sends messages that could clear its shortcut overlay.
+  setInterval(() => {
+    if ([...boardModes.values()].includes("shortcut")) renderShortcutOverlay();
+    refreshHandLabel();
+  }, 1000);
   return hudNode;
 }
 
@@ -202,9 +207,7 @@ function recordPacket(packet) {
   if (!packet?.board) return;
   latestPackets.set(packet.board, packet);
   seenAtMs.set(packet.board, performance.now());
-  if (packet.mode_id != null) {
-    boardModes.set(packet.board, String(packet.mode_id).toLowerCase());
-  }
+  boardModes.set(packet.board, String(packet.mode_id || "raw").trim().toLowerCase());
 }
 
 export function onYawRecenter(callback) {
@@ -224,7 +227,15 @@ export function handleBridgeEvent(value) {
   if (!value) return null;
   if (value.type === "snapshot") {
     applyAssistConfig(value.assist_config);
-    Object.values(value.boards || {}).forEach(recordPacket);
+    latestPackets.clear();
+    seenAtMs.clear();
+    boardModes.clear();
+    for (const packet of Object.values(value.boards || {})) {
+      const age = Math.max(0, (value.server_time_ms ?? packet.received_at) - packet.received_at);
+      if (age >= 2000) continue;
+      recordPacket(packet);
+      seenAtMs.set(packet.board, performance.now() - age);
+    }
     renderShortcutOverlay();
     const active = resolveActiveBoard();
     const packet = latestPackets.get(active) || null;

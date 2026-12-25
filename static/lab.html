@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>모션 분석실 · NU Motion</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/lab.css">
+</head>
+<body>
+<main>
+  <header><a href="/">← 대시보드</a><b>NU MOTION / LAB</b><span id="connection">연결 중</span></header>
+  <div class="title"><h1>모션 분석실</h1><span id="note" role="status">녹화하거나 합성 동작을 만들어 보세요.</span></div>
+  <section class="live">
+    <div class="row"><h2>실시간 진단</h2><span id="pair">양손 대기</span><span id="link"></span></div>
+    <div id="boards">센서 대기 중 · 장비 없이도 아래 합성 실험을 할 수 있습니다.</div>
+  </section>
+  <div class="layout">
+    <aside>
+      <section>
+        <h2>01 · 입력</h2>
+        <div class="row"><button id="record" class="primary">녹화 시작</button><button id="open">JSON 열기</button></div>
+        <input id="input" type="file" accept=".json" hidden>
+        <p>양손 합계 최대 12,000개 표본. 저장하기 전까지 이번 녹화는 이 탭에만 남습니다.</p>
+        <form id="generator">
+          <label>합성 동작<select name="pattern"><option value="swing">휘두르기</option><option value="twist">비틀기</option><option value="circle">원 그리기</option><option value="thrust">찌르기</option><option value="shake">흔들기</option><option value="rest">정지</option></select></label>
+          <div class="fields">
+            <label>길이 (초)<input name="seconds" type="number" min="1" max="30" value="4" required></label>
+            <label>주파수 (Hz)<input name="hz" type="number" min="25" max="200" value="100" required></label>
+            <label>잡음 σ<input name="noise" type="number" min="0" max="0.5" step="0.01" value="0.01" required></label>
+            <label>Z 편향 (rad/s)<input name="bias" type="number" min="-1" max="1" step="0.01" value="0" required></label>
+            <label>지연 상한 (ms)<input name="jitter" type="number" min="0" max="100" value="5" required></label>
+            <label>누락률 (%)<input name="loss" type="number" min="0" max="50" value="0" required></label>
+          </div>
+          <button class="wide">합성 데이터 만들기</button>
+        </form>
+      </section>
+      <section>
+        <h2>개인 동작 · DTW</h2>
+        <p>한 동작을 포함한 구간을 분석하고 등록하세요. 여러 동작 중 가장 긴 동작을 비교합니다. 이 브라우저에 최대 16개를 보관합니다.</p>
+        <label>기준 보드<select id="hand"></select></label>
+        <input id="name" maxlength="32" placeholder="동작 이름" aria-label="동작 이름">
+        <button class="wide" id="learn">선택한 동작 등록</button>
+        <div id="templates"></div>
+      </section>
+    </aside>
+    <article>
+      <section>
+        <div class="row"><h2>02 · 구간 재생</h2><strong id="position">0.00 s</strong><span id="count"></span></div>
+        <canvas id="plot" aria-label="보드별 각속도 크기와 재생 위치"></canvas>
+        <input id="cursor" type="range" min="0" max="1" value="0" aria-label="재생 위치">
+        <div class="row">
+          <button id="play">재생</button>
+          <select id="speed" aria-label="재생 속도"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>배
+          <label><input type="checkbox" id="loop">반복</label>
+          <label>시작 <input class="time" id="from" type="number" min="0" step="0.001" value="0"></label>
+          <label>끝 <input class="time" id="to" type="number" min="0" step="0.001" value="0"> 초</label>
+          <button id="analyze" class="primary">구간 분석</button>
+        </div>
+        <div id="poses"></div>
+        <p>각속도 크기(rad/s)와 롤·피치·요(°)를 표시합니다. 입체 표시는 보완 필터의 상대 자세입니다.</p>
+        <div class="row"><span>선택 구간 저장</span><button id="json">JSON</button><button id="csv">CSV</button><button id="report">분석 보고서</button></div>
+      </section>
+      <section>
+        <div class="row"><h2>03 · 필터 비교</h2><span id="alignment"></span></div>
+        <div id="results">분석 결과가 여기에 표시됩니다.</div>
+        <p>같은 표본을 두 필터에 각각 입력합니다. 각도 차이는 두 결과 간 차이이며 실제 자세 오차를 뜻하지 않습니다. 지연은 필터 한 번의 처리 시간입니다.</p>
+      </section>
+    </article>
+  </div>
+</main>
+<script type="module" src="/static/lab.js"></script>
+</body>
+</html>

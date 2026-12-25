@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -19,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from serial.tools import list_ports
 
 from solve_toy.hub import SensorHub
+from solve_toy.bridge import MotionOutput
+from solve_toy.lab import analyze, simulate
 from solve_toy.protocol import normalize_packet
 from solve_toy.serial_manager import SerialManager
 from solve_toy.sources import DemoSource
@@ -78,7 +81,8 @@ async def _json_body(request: Request) -> dict[str, Any]:
 
 
 def create_app(
-    demo: bool = False, hub: SensorHub | None = None, sensor_token: str | None = None
+    demo: bool = False, hub: SensorHub | None = None, sensor_token: str | None = None,
+    motion_udp: int | None = None,
 ) -> FastAPI:
     """Build an app with its own hub, serial manager and optional demo source."""
     hub = hub or SensorHub()
@@ -89,11 +93,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        output = MotionOutput(motion_udp) if motion_udp is not None else None
+        if output:
+            hub.motion_sink = output
         if demo_source:
             demo_source.start()
         try:
             yield
         finally:
+            if output:
+                hub.motion_sink = None
+                output.close()
             if demo_source:
                 await demo_source.stop()
 
@@ -113,6 +123,24 @@ def create_app(
     async def index() -> FileResponse:
         return FileResponse(STATIC / "index.html")
 
+    @app.get("/lab")
+    async def lab_page() -> FileResponse:
+        return FileResponse(STATIC / "lab.html")
+
+    @app.post("/api/lab/simulate")
+    async def simulate_motion(request: Request):
+        try:
+            return await asyncio.to_thread(simulate, await _json_body(request))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/lab/analyze")
+    async def analyze_motion(request: Request):
+        try:
+            return await asyncio.to_thread(analyze, await _json_body(request))
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=f"분석할 데이터를 확인하세요. {exc}") from exc
+
     @app.get("/{experience}")
     async def experience_index(experience: str) -> FileResponse:
         """Serve every motion experience from the shared sensor process."""
@@ -123,7 +151,10 @@ def create_app(
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
-        return {**hub.status(), "serial_connections": serial_manager.snapshot()}
+        output = hub.motion_sink
+        bridge = (dict(port=motion_udp, sent=output.sent, dropped=output.dropped)
+                  if isinstance(output, MotionOutput) else None)
+        return {**hub.status(), "serial_connections": serial_manager.snapshot(), "motion_udp": bridge}
 
     @app.get("/api/serial/ports")
     async def api_serial_ports() -> dict[str, Any]:
@@ -187,6 +218,13 @@ def create_app(
         if command not in ALLOWED_COMMANDS:
             raise HTTPException(status_code=422, detail="지원하지 않는 보드 명령입니다.")
         try:
+            if command == "CAL_GYRO":
+                matching = [board for board, source in hub.sources.items()
+                            if source.upper() == f"SERIAL:{port.upper()}"]
+                if not matching:
+                    raise ValueError("연결된 보드의 정지 표본을 기다리세요.")
+                for board in matching:
+                    hub.calibration_window(board)
             serial_manager.send_command(port, command)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -256,7 +294,7 @@ def create_app(
 
     @app.get("/api/shortcut")
     async def api_get_shortcut() -> dict[str, Any]:
-        return {"ok": True, "shortcut": hub.shortcut.status()}
+        return {"ok": True, "shortcut": hub.shortcut.status(round(time.time() * 1000))}
 
     @app.post("/api/shortcut")
     async def api_set_shortcut(request: Request) -> dict[str, Any]:
@@ -275,10 +313,11 @@ def create_app(
             await websocket.send_json(
                 {
                     "type": "snapshot",
+                    "server_time_ms": round(time.time() * 1000),
                     "boards": hub.latest,
                     "assist_config": hub.assist_config.as_dict(),
                     "filter": hub.filter_info(),
-                    "shortcut": hub.shortcut.status(),
+                    "shortcut": hub.shortcut.status(round(time.time() * 1000)),
                 }
             )
             while True:
@@ -296,6 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="센서 없이 데모 데이터 생성")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--web-port", type=int, default=8000)
+    parser.add_argument("--motion-udp", type=int, help="지정한 로컬 UDP 포트로 자세 전송 (기본 꺼짐)")
     parser.add_argument(
         "--allow-remote",
         action="store_true",
@@ -326,4 +366,4 @@ if __name__ == "__main__":
                 "의도한 것이면 --allow-remote 를 함께 지정하세요."
             )
         print("[경고] 외부 접근이 열려 있습니다. 대시보드 API에는 인증이 없습니다.")
-    uvicorn.run(create_app(demo=args.demo), host=args.host, port=args.web_port)
+    uvicorn.run(create_app(demo=args.demo, motion_udp=args.motion_udp), host=args.host, port=args.web_port)

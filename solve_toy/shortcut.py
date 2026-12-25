@@ -2,7 +2,7 @@
 
 Implements the PC counterpart specified in andrew/andrew.ino:
 - Tracks per-board MODE_SHORTCUT updown_count and sends EASTER=ON to both boards
-  when LEFT and RIGHT both reach >= 10 vertical cycles.
+  when LEFT and RIGHT reach 10 vertical cycles within 250 ms of each other.
 - Recognizes crisp wrist-flick shortcuts in MODE_SHORTCUT with rebound hysteresis
   and firmware-specified per-action cooldowns (SAVE 300ms, UNDO/REDO 700ms, CAPTURE 1000ms).
 - Optional OS keystroke dispatch on Windows (off by default for safety).
@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 EASTER_THRESHOLD = 10
 EASTER_DURATION_MS = 6000
+PAIR_WINDOW_MS = 250
 
 SAVE_COOLDOWN_MS = 300
 UNDO_COOLDOWN_MS = 700
@@ -75,6 +76,8 @@ SHORTCUTS: dict[str, ShortcutSpec] = {
 
 @dataclass
 class _BoardShortcutState:
+    crossed_ms: int | None = None
+    last_ms: int | None = None
     mode_id: str = "raw"
     updown_count: int = 0
     zero_valid: bool = False
@@ -108,20 +111,41 @@ class ShortcutEngine:
         self.os_keys_enabled = enabled
         return self.status()
 
+    def disconnect(self, board: str) -> None:
+        self._boards.pop(board, None)
+        if board in ("LEFT", "RIGHT"):
+            self._easter_latched = False
+
     def observe(
         self,
         board: str,
         extra: dict[str, Any],
         gyro_aligned: dict[str, float],
         now_ms: int,
+        *,
+        resumed: bool = False,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Process one packet. Returns (ws_events_to_broadcast, serial_commands_to_send)."""
         events: list[dict[str, Any]] = []
         commands: list[str] = []
 
         st = self._boards.setdefault(board, _BoardShortcutState())
-        st.mode_id = str(extra.get("mode_id", st.mode_id or "raw")).lower()
+        # The first packet after a gap may still carry a count or flick from
+        # the previous session. Require fresh motion before dispatching again.
+        if resumed:
+            st.crossed_ms = None
+            st.armed = False
+            st.quiet_frames = 0
+        previous = EASTER_THRESHOLD if resumed else st.updown_count
+        st.mode_id = str(extra.get("mode_id", "raw")).strip().lower()
         st.updown_count = int(extra.get("updown_count", 0))
+        if st.mode_id != "shortcut" or st.updown_count < EASTER_THRESHOLD:
+            st.crossed_ms = None
+            if st.mode_id != "shortcut":
+                st.updown_count = 0
+        elif previous < EASTER_THRESHOLD:
+            st.crossed_ms = now_ms
+        st.last_ms = now_ms
         st.zero_valid = bool(extra.get("zero_valid", False))
         st.easter = bool(extra.get("easter", False))
 
@@ -138,7 +162,11 @@ class ShortcutEngine:
         )
         if not both_ready:
             self._easter_latched = False
-        elif not self._easter_latched and now_ms >= self._easter_until_ms:
+        elif (
+            not self._easter_latched and now_ms >= self._easter_until_ms
+            and all(s.crossed_ms is not None and 0 <= now_ms - s.crossed_ms <= PAIR_WINDOW_MS
+                    for s in (left, right))
+        ):
             self._easter_latched = True
             self._easter_until_ms = now_ms + EASTER_DURATION_MS
             self.easter_trigger_count += 1
@@ -201,7 +229,7 @@ class ShortcutEngine:
             return "SAVE" if gy > 0 else "CAPTURE"
         return None
 
-    def status(self) -> dict[str, Any]:
+    def status(self, now_ms: int | None = None) -> dict[str, Any]:
         return {
             "os_keys_enabled": self.os_keys_enabled,
             "easter_trigger_count": self.easter_trigger_count,
@@ -213,6 +241,7 @@ class ShortcutEngine:
                     "easter": st.easter,
                 }
                 for board, st in self._boards.items()
+                if now_ms is None or (st.last_ms is not None and 0 <= now_ms - st.last_ms < 2000)
             },
             "recent_actions": list(self.recent_actions),
         }

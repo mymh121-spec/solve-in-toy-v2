@@ -119,22 +119,23 @@ async function disconnectPort() {
   setTimeout(() => loadPorts(), 150);
 }
 
-function boardTemplate(id) {
-  return `<article class="board-card" data-board="${id}">
-    <div class="card-top"><h2>${id}</h2><span class="board-status"><i class="status-dot"></i><span>데이터 대기</span></span></div>
+function boardTemplate() {
+  return `<article class="board-card">
+    <div class="card-top"><h2></h2><span class="board-status"><i class="status-dot"></i><span>데이터 대기</span></span></div>
     <div class="card-body">
-      <div class="orientation"><div class="sensor-cube">${id[0] || "?"}</div></div>
+      <div class="orientation"><div class="sensor-cube"></div></div>
       <div class="metric-group">
         <div><div class="metric-title">ACCEL · m/s²</div><div class="metrics">${metricCells("a")}</div></div>
         <div><div class="metric-title">GYRO · rad/s · ALIGNED</div><div class="metrics">${metricCells("g")}</div></div>
         <div><div class="metric-title">POSE · deg</div><div class="metrics">${poseCells()}</div></div>
       </div>
     </div>
+    <div class="conducting-stats" hidden></div>
     <div class="card-actions">
       <span class="source">source: —</span>
       <div class="card-buttons">
-        <button type="button" class="recenter-btn" data-recenter="${id}" title="손에 쥔 채 현재 방향을 정면(YAW 0°)으로 즉시 맞춥니다 (NU-40 BUTTON2)">정면 리셋</button>
-        <button type="button" data-align="${id}" title="바닥에 평평하게 놓고 자이로 편차와 수평 영점을 보정합니다">바닥 영점 보정</button>
+        <button type="button" class="recenter-btn" data-recenter title="손에 쥔 채 현재 방향을 정면(YAW 0°)으로 즉시 맞춥니다 (NU-40 BUTTON2)">정면 리셋</button>
+        <button type="button" data-align title="바닥에 평평하게 놓고 자이로 편차와 수평 영점을 보정합니다">바닥 영점 보정</button>
       </div>
     </div>
   </article>`;
@@ -156,8 +157,13 @@ function metricCells(prefix) {
 function ensureBoard(id) {
   if (boards.has(id)) return boards.get(id);
   const host = document.querySelector("#boards");
-  host.insertAdjacentHTML("beforeend", boardTemplate(id));
+  host.insertAdjacentHTML("beforeend", boardTemplate());
   const card = host.lastElementChild;
+  card.dataset.board = id;
+  card.querySelector("h2").textContent = id;
+  card.querySelector(".sensor-cube").textContent = id[0] || "?";
+  card.querySelector("[data-recenter]").dataset.recenter = id;
+  card.querySelector("[data-align]").dataset.align = id;
   const state = { id, card, source: null, boardCalibrationCapable: false, modeId: "raw", updownCount: 0, easter: false, lastAt: 0, roll: 0, pitch: 0, yaw: 0, history: { x: [], y: [], z: [] } };
   boards.set(id, state);
   sortCards();
@@ -182,14 +188,14 @@ function updateShortcutVisual() {
   if (activeBoards.length) {
     document.querySelector("#shortcutBoards").textContent =
       `${activeBoards.map(state => state.id).join(" + ")} · 키보드 입력 모드 활성화`;
-    const leftCount = boards.get("LEFT")?.updownCount || 0;
-    const rightCount = boards.get("RIGHT")?.updownCount || 0;
-    const easterActive = [...boards.values()].some(state => state.easter);
+    const leftCount = activeBoards.find(state => state.id === "LEFT")?.updownCount || 0;
+    const rightCount = activeBoards.find(state => state.id === "RIGHT")?.updownCount || 0;
+    const easterActive = activeBoards.some(state => state.easter);
     const progress = document.querySelector("#easterProgress");
     if (progress) {
       progress.textContent = easterActive
         ? `양손 이스터에그 발동 중! (LEFT ${leftCount}/10 · RIGHT ${rightCount}/10 · LED GLITCH ON)`
-        : `양손 이스터에그(위아래 왕복 10회): LEFT ${leftCount}/10 · RIGHT ${rightCount}/10`;
+        : `양손 10회 도달 시차 250ms 이내 · LEFT ${leftCount}/10 · RIGHT ${rightCount}/10`;
     }
   }
 }
@@ -311,16 +317,16 @@ function handleRecenterEvent(event) {
   toast(`${event.board} · ${sourceLabel}으로 YAW 0° 정렬 완료`);
 }
 
-function updateBoard(packet) {
+function updateBoard(packet, ageMs = 0) {
   const state = ensureBoard(packet.board);
   const now = performance.now();
   const dt = state.lastAt ? Math.min((now - state.lastAt) / 1000, .1) : 0;
-  state.lastAt = now;
+  state.lastAt = now - ageMs;
   state.source = packet.source || state.source;
   state.boardCalibrationCapable = Boolean(packet.board_calibration_capable);
-  state.modeId = String(packet.mode_id || state.modeId || "raw").toLowerCase();
-  if (packet.updown_count != null) state.updownCount = Number(packet.updown_count) || 0;
-  if (packet.easter != null) state.easter = Boolean(packet.easter);
+  state.modeId = String(packet.mode_id || "raw").trim().toLowerCase();
+  state.updownCount = Number(packet.updown_count) || 0;
+  state.easter = Boolean(packet.easter);
   const gyro = packet.gyro_aligned || packet.gyro;
   ["x", "y", "z"].forEach(axis => {
     setValue(state.card, `a${axis}`, packet.accel[axis]);
@@ -349,6 +355,14 @@ function updateBoard(packet) {
     ? (packet.stationary ? "BOARD CAL · STILL" : "BOARD CAL · LIVE")
     : (state.boardCalibrationCapable ? "BOARD CAL REQUIRED" : "FIRMWARE UPDATE");
   state.card.querySelector(".source").textContent = `source: ${packet.source || "unknown"}`;
+  const stats = packet.conducting;
+  if (stats) {
+    const summary = state.card.querySelector(".conducting-stats");
+    summary.hidden = !(stats.total_beats || stats.expired_strokes);
+    const interval = stats.interval_ms ? ` · 직전 ${stats.interval_ms} ms` : "";
+    const text = `지휘 ${stats.total_beats}박${interval} · 너무 빠름 ${stats.rejected_beats}회 · 동작 만료 ${stats.expired_strokes}회`;
+    if (summary.textContent !== text) summary.textContent = text;
+  }
   updateShortcutVisual();
   packets++;
 }
@@ -364,7 +378,10 @@ function connect() {
       syncAssistControls(data.assist_config);
       syncFilterControl(data.filter);
       syncShortcutControl(data.shortcut);
-      Object.values(data.boards || {}).forEach(updateBoard);
+      for (const packet of Object.values(data.boards || {})) {
+        const age = Math.max(0, (data.server_time_ms ?? packet.received_at) - packet.received_at);
+        if (age < 2000) updateBoard(packet, age);
+      }
     } else if (data.type === "sensor") updateBoard(data);
     else if (data.type === "recenter") handleRecenterEvent(data);
     else if (data.type === "assist") syncAssistControls(data.config);
@@ -393,7 +410,7 @@ function setServer(online) {
 }
 
 async function calibrate(id) {
-  const button = document.querySelector(`[data-align="${id}"]`);
+  const button = boards.get(id)?.card.querySelector("[data-align]");
   if (button) button.disabled = true;
   try {
     const state = boards.get(id);
@@ -420,7 +437,7 @@ async function calibrate(id) {
 }
 
 function handleCalibrationEvent(event) {
-  const button = document.querySelector(`[data-align="${event.board}"]`);
+  const button = boards.get(event.board)?.card.querySelector("[data-align]");
   if (button) button.disabled = event.status === "started";
   if (event.status === "started") {
     toast(`${event.board} 보드 보정 시작 · 그대로 두세요.`);

@@ -1,3 +1,4 @@
+import { createDrill, damp } from "/static/drills.js";
 import * as THREE from "/static/vendor/v01851/three.module.min.js";
 import { handleBridgeEvent, onActiveHandPacket, onYawRecenter } from "/static/mode-overlay.js";
 
@@ -161,12 +162,14 @@ onActiveHandPacket((packet) => {
   }
 });
 
+const drill = createDrill("slice", canvas);
 function connectMotionBridge() {
   const protocol = location.protocol === "https:" ? "wss" : "ws";
   const socket = new WebSocket(`${protocol}://${location.host}/ws`);
   socket.addEventListener("message", (event) => {
     const packet = handleBridgeEvent(JSON.parse(event.data));
     if (!packet || packet.type !== "sensor") return;
+    drill.input(packet);
     if (packet.orientation) {
       lastEuler = { ...packet.orientation };
       setEuler(packet.orientation, true);
@@ -188,25 +191,31 @@ canvas.addEventListener("pointermove", (event) => {
   const delta = new THREE.Quaternion().setFromEuler(new THREE.Euler(dy, dx, 0, "YXZ"));
   targetQuaternion.premultiply(delta); sensorActive = true; lastSensorAt = 0;
 });
+canvas.addEventListener("pointercancel", () => { dragging = false; });
 canvas.addEventListener("pointerup", () => { dragging = false; });
 canvas.addEventListener("wheel", (event) => { camera.position.z = THREE.MathUtils.clamp(camera.position.z + event.deltaY * 0.006, 7.2, 14); }, { passive: true });
 canvas.addEventListener("dblclick", () => ignite(bladeTarget < 0.5));
 
-const clock = new THREE.Clock();
+const startTime = performance.now();
+let lastFrame = startTime;
 function animate() {
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  drill.update(now, dt);
   requestAnimationFrame(animate);
-  const time = clock.getElapsedTime();
+  const time = (performance.now() - startTime) / 1000;
   if (lastSensorAt && performance.now() - lastSensorAt > 1800) resetOrientation();
-  saber.quaternion.slerp(targetQuaternion, 0.105 + angularEnergy * 0.1);
-  saber.position.x = THREE.MathUtils.lerp(saber.position.x, -1.65, 0.08);
-  saber.position.y = THREE.MathUtils.lerp(saber.position.y, -1.42, 0.08);
-  bladePivot.scale.y = THREE.MathUtils.lerp(bladePivot.scale.y, bladeTarget, 0.15);
+  saber.quaternion.slerp(targetQuaternion, damp(0.105 + angularEnergy * 0.1, dt));
+  saber.position.x = THREE.MathUtils.lerp(saber.position.x, -1.65, damp(0.08, dt));
+  saber.position.y = THREE.MathUtils.lerp(saber.position.y, -1.42, damp(0.08, dt));
+  bladePivot.scale.y = THREE.MathUtils.lerp(bladePivot.scale.y, bladeTarget, damp(0.15, dt));
   const pulse = 1 + Math.sin(time * 21) * 0.025 + angularEnergy * 0.2;
   plasma.scale.x = plasma.scale.z = pulse;
   aura.scale.x = aura.scale.z = 1 + angularEnergy * 0.45;
   bladeLight.intensity = 14 + Math.sin(time * 25) * 1.2 + angularEnergy * 9;
   emitterLight.intensity = 25 + Math.sin(time * 19) * 2;
-  angularEnergy *= 0.94;
+  angularEnergy *= 0.94 ** (60 * dt);
   renderer.render(scene, camera);
   if (!document.documentElement.classList.contains("webgl-ready")) document.documentElement.classList.add("webgl-ready");
 }

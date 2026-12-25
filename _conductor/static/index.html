@@ -6,11 +6,12 @@
   <meta name="theme-color" content="#05070c">
   <meta name="description" content="6축 IMU 및 마우스 지휘로 실시간 BPM과 강약을 제어하는 WebGL 3D 오케스트라 지휘봉">
   <title>Orchestra Conductor 3D Asset</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/conductor/static/styles.css">
   <link rel="stylesheet" href="/static/navigation.css">
   <link rel="stylesheet" href="/static/experience-light.css?v=1">
 </head>
-<body>
+<body class="conductor-page">
   <nav class="motion-nav" aria-label="모션 페이지">
     <a class="brand" href="/">NU MOTION</a>
     <div>
@@ -32,7 +33,7 @@
   <section class="podium-panel" aria-label="오케스트라 지휘 콘솔">
     <div class="podium-header">
       <div>
-        <p class="podium-eyebrow">6-DOF MAESTRO · YAW-FREE BEAT ENGINE</p>
+        <p class="podium-eyebrow">NU MOTION · CONDUCTOR</p>
         <strong id="pieceTitle">베토벤 · 환희의 송가</strong>
       </div>
       <button id="audioToggle" type="button" class="audio-btn">사운드 켜기</button>
@@ -41,7 +42,7 @@
     <div class="podium-metrics">
       <div class="podium-stat">
         <span>TEMPO</span>
-        <b id="bpmReadout">104 <small>BPM</small></b>
+        <b id="bpmReadout">— <small>BPM</small></b>
       </div>
       <div class="podium-stat">
         <span>DYNAMICS</span>
@@ -49,12 +50,12 @@
       </div>
       <div class="podium-stat">
         <span>SECTION CUE</span>
-        <b id="cueReadout">전체 (Tutti)</b>
+        <b id="cueReadout">전체</b>
       </div>
     </div>
 
     <div class="beat-strip" aria-label="4분의 4박자 표시">
-      <span class="beat-dot active" data-beat="1">1</span>
+      <span class="beat-dot" data-beat="1">1</span>
       <span class="beat-dot" data-beat="2">2</span>
       <span class="beat-dot" data-beat="3">3</span>
       <span class="beat-dot" data-beat="4">4</span>
@@ -68,7 +69,29 @@
       </select>
       <button id="autoMaestroBtn" type="button" class="maestro-btn" aria-pressed="false">자동 지휘 시연</button>
     </div>
-    <p id="conductHint" class="podium-hint">보드가 없어도 화면 위에서 마우스를 위아래로 흔들면 박자·속도·음량이 실시간으로 연주됩니다.</p>
+    <section class="practice" aria-label="템포 연습">
+      <div class="practice-row">
+        <select id="meter" aria-label="연습 박자">
+          <option value="3">3/4</option>
+          <option value="4" selected>4/4</option>
+          <option value="6">6/8</option>
+        </select>
+        <label for="targetBpm">목표 <output id="targetLabel" for="targetBpm">108</output> BPM</label>
+        <input id="targetBpm" type="range" min="40" max="210" value="108">
+        <button type="button" id="resetPractice">초기화</button>
+      </div>
+      <div class="practice-row">
+        <button type="button" id="tapBeat" aria-keyshortcuts="T">박자 찍기 <kbd>T</kbd></button>
+        <button type="button" id="guideToggle" aria-pressed="false" title="목표 BPM에 맞춰 빛나는 연습 표시">박자등</button>
+        <div class="practice-summary">
+          <strong id="practiceResult">두 박부터 측정합니다</strong>
+          <span id="practiceDetail" title="최근 8구간에서 목표 간격과 실제 간격 차이의 절댓값을 평균합니다.">최근 8구간 · 평균 절대 오차</span>
+        </div>
+      </div>
+      <div id="errorStrip" aria-hidden="true"></div>
+      <div class="practice-row history"><button id="saveRun">기록 비교</button><span id="comparison">이전 기록 없음</span></div>
+    </section>
+    <p id="conductHint" class="podium-hint">화면에서 마우스를 위아래로 움직이거나 T 키로 박자를 찍어 보세요.</p>
   </section>
 
   <aside id="shortcutModeOverlay" class="shortcut-mode-overlay" aria-live="polite" hidden>
@@ -77,6 +100,6 @@
     <img src="/static/keyboard-shortcut.png" alt="단축키 모드를 나타내는 검은색 키보드">
   </aside>
   <noscript>이 3D 에셋을 보려면 JavaScript를 활성화해 주세요.</noscript>
-  <script type="module" src="/conductor/static/app.js?v=1"></script>
+  <script type="module" src="/conductor/static/app.js?v=2"></script>
 </body>
 </html>

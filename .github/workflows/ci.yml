@@ -5,6 +5,19 @@ on:
   pull_request:
 
 jobs:
+  conductor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: node --test tests/practice.test.mjs
+      - run: |
+          for file in _*/static/app.js static/*.js; do
+            node --check "$file"
+          done
+
   python:
     runs-on: ubuntu-latest
     strategy:

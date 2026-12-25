@@ -1,20 +1,42 @@
 import * as THREE from "/static/vendor/v01851/three.module.min.js";
-import { handleBridgeEvent, onActiveHandPacket, onYawRecenter } from "/static/mode-overlay.js";
+import { handleBridgeEvent, onActiveHandPacket, onYawRecenter, resolveActiveBoard } from "/static/mode-overlay.js";
+import { Practice, PointerStroke } from "./practice.js";
 import { OrchestraSynth, REPERTOIRE } from "./synth.js";
 
 const canvas = document.querySelector("#viewport");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setSize(window.innerWidth, window.innerHeight, false);
-renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.2;
+const context = canvas.getContext("webgl2", { antialias: true, alpha: true, powerPreference: "high-performance" });
+const renderer = context ? new THREE.WebGLRenderer({ canvas, context, alpha: true }) : null;
+if (renderer) {
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.2;
+}
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.05, 80);
-const fittedDistance = () => Math.max(9.2, 4.4 / (Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * (innerWidth / innerHeight)));
-camera.position.set(0, 0.45, fittedDistance());
-camera.lookAt(0, 0.25, 0);
+let zoomFactor = 1;
+// Frame the stage in the free rectangle between the controls. Keep the canvas
+// full-size so the baton and trail can naturally swing past its edges.
+function fitStage() {
+  const panel = document.querySelector(".podium-panel").getBoundingClientRect();
+  const nav = document.querySelector(".motion-nav").getBoundingClientRect();
+  const hud = document.querySelector("#yawAssistHud").getBoundingClientRect();
+  const stacked = innerWidth <= 640 && innerHeight > 540;
+  const left = stacked ? 0 : panel.right;
+  const top = (stacked ? panel : nav).bottom;
+  const width = Math.max(1, innerWidth - left);
+  const height = Math.max(1, hud.top - top);
+  camera.setViewOffset(width, height, -left, -top, innerWidth, innerHeight);
+  const distance = Math.max(12.7, 4.2 * height / (width * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))));
+  camera.position.set(0, 0.68, distance * zoomFactor);
+  camera.lookAt(0, 0.68, 0);
+  const fallback = document.querySelector(".fallback-baton");
+  fallback.style.left = `${left + width / 2}px`;
+  fallback.style.top = `${top + height / 2 - 35}px`;
+  fallback.style.width = `${width * 0.85}px`;
+}
 
 // Concert hall lighting
 scene.add(new THREE.HemisphereLight(0xfff1d6, 0x0b1320, 0.95));
@@ -145,14 +167,17 @@ let lastSensorAt = 0;
 let autoMaestro = false;
 let angularEnergy = 0;
 let leftExpression = 1.0;
+let leftExpressionAt = -Infinity;
+let maestroPhase = 0;
+let prevMaestroBeat = 0;
+const pointer = new PointerStroke();
 
 let liveBpm = REPERTOIRE.ode.defaultBpm;
 let liveDyn = "mf";
 let liveGain = 0.72;
 let liveCue = "tutti";
-let beatInBar = 1;
-const beatTimes = [];
-let lastBeatAt = 0;
+let beatInBar = 0;
+const practice = new Practice(liveBpm);
 
 // UI bindings
 const audioBtn = document.querySelector("#audioToggle");
@@ -164,7 +189,71 @@ const dynNode = document.querySelector("#dynReadout");
 const cueNode = document.querySelector("#cueReadout");
 const hintNode = document.querySelector("#conductHint");
 
-const CUE_LABELS = { strings: "현악 (Strings)", tutti: "전체 (Tutti)", brass: "금관 (Brass)" };
+const targetInput = document.querySelector("#targetBpm");
+const targetLabel = document.querySelector("#targetLabel");
+const guide = document.querySelector("#guideToggle");
+const meter = document.querySelector("#meter");
+const strip = document.querySelector(".beat-strip");
+const comparison = document.querySelector("#comparison");
+const bestKey = () => "nu.tempo." + meter.value + "." + practice.targetBpm;
+let prior = null;
+const practiceResult = document.querySelector("#practiceResult");
+const practiceDetail = document.querySelector("#practiceDetail");
+const marks = Array.from({ length: 8 }, () => document.querySelector("#errorStrip").appendChild(document.createElement("i")));
+const defaultHint = hintNode.textContent;
+
+function renderPractice() {
+  const errors = practice.errors;
+  const last = Math.round(errors.at(-1));
+  if (autoMaestro) {
+    practiceResult.textContent = "자동 시연 중";
+    practiceDetail.textContent = "연습 기록에서 제외";
+  } else if (!errors.length) {
+    practiceResult.textContent = practice.count ? "첫 박 · 한 번 더" : "두 박부터 측정합니다";
+    practiceDetail.textContent = "최근 8구간 · 평균 절대 오차";
+  } else {
+    const mean = errors.reduce((sum, e) => sum + Math.abs(e), 0) / errors.length;
+    const feedback = last === 0 ? "목표 일치" : `${Math.abs(last)} ms ${last > 0 ? "느림" : "빠름"}`;
+    practiceResult.textContent = `${practice.count}박 · ${feedback}`;
+    practiceDetail.textContent = `${errors.length}구간 · 평균 오차 ${Math.round(mean)} ms`;
+  }
+  marks.forEach((mark, index) => {
+    const error = errors[index - (marks.length - errors.length)];
+    if (error === undefined) {
+      mark.removeAttribute("style");
+      return;
+    }
+    mark.style.setProperty("--position", `${50 + Math.max(-40, Math.min(40, error / 3))}%`);
+    mark.style.setProperty("--mark", Math.abs(error) <= 30 ? "#63e6d3" : "#ffd166");
+  });
+}
+
+function resetPractice(target = practice.targetBpm) {
+  practice.reset(target);
+  pointer.reset();
+  targetInput.value = String(target);
+  targetLabel.value = String(target);
+  try { prior = JSON.parse(localStorage.getItem(bestKey())); } catch { prior = null; }
+  comparison.textContent = prior ? "이전 평균 오차 " + prior.mean + " ms" : "이전 기록 없음";
+  guide.style.setProperty("--period", `${60000 / target}ms`);
+  beatInBar = 0;
+  liveBpm = REPERTOIRE[synth.pieceKey].defaultBpm;
+  liveDyn = "mf";
+  liveGain = 0.72;
+  liveCue = "tutti";
+  maestroPhase = prevMaestroBeat = 0;
+  renderPractice();
+  renderConductingHud();
+}
+
+function setAuto(enabled) {
+  autoMaestro = enabled;
+  autoBtn.setAttribute("aria-pressed", String(enabled));
+  autoBtn.textContent = enabled ? "시연 중지" : "자동 지휘 시연";
+  resetPractice();
+}
+
+const CUE_LABELS = { strings: "현악", tutti: "전체", brass: "금관" };
 
 function dynamicsFromEnergy(energy) {
   if (energy < 0.85) return ["pp", 0.24];
@@ -176,44 +265,36 @@ function dynamicsFromEnergy(energy) {
 }
 
 function renderConductingHud() {
-  bpmNode.innerHTML = `${Math.round(liveBpm)} <small>BPM</small>`;
+  // The synth smooths tempo changes; show the measured cadence for practice.
+  const tempo = autoMaestro ? liveBpm : practice.bpm;
+  bpmNode.innerHTML = `${tempo === null ? "—" : Math.round(tempo)} <small>BPM</small>`;
   dynNode.textContent = liveDyn;
   dynNode.dataset.dyn = liveDyn;
-  cueNode.textContent = CUE_LABELS[liveCue] || "전체 (Tutti)";
+  cueNode.textContent = CUE_LABELS[liveCue] || CUE_LABELS.tutti;
   document.querySelectorAll(".beat-dot").forEach((dot) => {
     dot.classList.toggle("active", Number(dot.dataset.beat) === beatInBar);
   });
 }
 
-function triggerBeat({ bpm, dynamics, gain, cue, beat }) {
-  const now = performance.now();
-  if (now - lastBeatAt < 230) return;
-  if (typeof bpm === "number") {
-    liveBpm = bpm;
-  } else if (lastBeatAt && now - lastBeatAt < 1650) {
-    beatTimes.push(now - lastBeatAt);
-    if (beatTimes.length > 4) beatTimes.shift();
-    const sorted = [...beatTimes].sort((a, b) => a - b);
-    const median = sorted[Math.floor(sorted.length / 2)];
-    const measured = Math.max(42, Math.min(208, 60000 / median));
-    liveBpm = liveBpm * 0.35 + measured * 0.65;
-  } else if (now - lastBeatAt >= 1650) {
-    beatTimes.length = 0;
-    beatInBar = 0;
+function triggerBeat({ bpm, dynamics, gain, cue, beat, source = "pointer", at = performance.now(), interval }) {
+  if (source !== "auto") {
+    if (autoMaestro) setAuto(false);
+    if (!practice.accept(source, at, interval)) return;
   }
-  lastBeatAt = now;
-
+  liveBpm = bpm ?? (practice.bpm === null ? REPERTOIRE[synth.pieceKey].defaultBpm
+    : THREE.MathUtils.clamp(practice.bpm, 40, 210));
   liveDyn = dynamics || liveDyn;
   liveGain = typeof gain === "number" ? gain : liveGain;
   liveCue = cue || liveCue;
-  beatInBar = beat || (beatInBar % 4) + 1;
+  beatInBar = source === "auto" ? beat : ((practice.count - 1) % Number(meter.value)) + 1;
+  renderPractice();
 
   const excited = synth.playBeat({
     bpm: liveBpm,
     gain: liveGain,
     cue: liveCue,
     beatInBar,
-    expression: leftExpression,
+    expression: source === "imu:RIGHT" && performance.now() - leftExpressionAt < 2000 ? leftExpression : 1,
   });
   Object.keys(sectionLevels).forEach((k) => {
     sectionLevels[k] = Math.max(sectionLevels[k], excited[k] || 0.25);
@@ -240,21 +321,58 @@ audioBtn.addEventListener("click", async () => {
 pieceSelect.addEventListener("change", () => {
   const piece = synth.setPiece(pieceSelect.value);
   pieceTitle.textContent = piece.title;
-  liveBpm = piece.defaultBpm;
-  beatInBar = 1;
-  renderConductingHud();
+  resetPractice(piece.defaultBpm);
 });
 
 autoBtn.addEventListener("click", async () => {
-  autoMaestro = !autoMaestro;
-  autoBtn.setAttribute("aria-pressed", String(autoMaestro));
-  autoBtn.textContent = autoMaestro ? "시연 중지" : "자동 지휘 시연";
+  setAuto(!autoMaestro);
   if (autoMaestro && !synth.enabled) {
     const on = await synth.toggle(true);
     audioBtn.classList.toggle("active", on);
     audioBtn.textContent = on ? "사운드 켜짐" : "사운드 켜기";
   }
 });
+
+targetInput.addEventListener("input", () => resetPractice(Number(targetInput.value)));
+meter.addEventListener("change", () => {
+  strip.replaceChildren();
+  strip.dataset.meter = meter.value;
+  strip.setAttribute("aria-label", meter.selectedOptions[0].textContent+" 연습 박자");
+  strip.style.gridTemplateColumns = `repeat(${meter.value}, 1fr)`;
+  for (let i=1; i<=Number(meter.value); i++) {
+    const dot = document.createElement("span");
+    dot.className = "beat-dot";
+    dot.dataset.beat = dot.textContent = String(i);
+    strip.append(dot);
+  }
+  resetPractice();
+});
+document.querySelector("#saveRun").addEventListener("click", () => {
+  const errors=practice.errors;
+  if (!errors.length) { comparison.textContent="두 박 이상 입력하세요."; return; }
+  const mean=Math.round(errors.reduce((s,e)=>s+Math.abs(e),0)/errors.length);
+  const previous=prior ? "이전 "+prior.mean+" → " : "";
+  prior={mean, count:errors.length};
+  comparison.textContent=previous+"이번 "+mean+" ms ("+errors.length+"구간)";
+  try { localStorage.setItem(bestKey(),JSON.stringify(prior)); }
+  catch { comparison.textContent += " · 저장 불가"; }
+});
+guide.addEventListener("click", () => {
+  guide.setAttribute("aria-pressed", String(guide.getAttribute("aria-pressed") !== "true"));
+});
+document.querySelector("#resetPractice").addEventListener("click", () => resetPractice());
+function tap() {
+  pointer.reset();
+  triggerBeat({ source: "tap", dynamics: "mf", gain: 0.72, cue: "tutti" });
+}
+document.querySelector("#tapBeat").addEventListener("click", tap);
+window.addEventListener("keydown", event => {
+  if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.code !== "KeyT") return;
+  if (event.target.matches("input:not([type=range]), select, textarea, [contenteditable]")) return;
+  event.preventDefault();
+  tap();
+});
+resetPractice();
 
 // Public 3D asset API (matches lightsaber3D / gun3D / fishingRod3D / tennisRacket3D)
 function setEuler({ roll = 0, pitch = 0, yaw = 0 }, degrees = true) {
@@ -314,13 +432,15 @@ function connectMotionBridge() {
     const raw = JSON.parse(event.data);
     // Optional dual-hand synergy: LEFT board pitch modulates orchestral expression swell!
     if (raw.type === "sensor" && raw.board === "LEFT" && raw.orientation) {
+      leftExpressionAt = raw.mode_id === "shortcut" ? -Infinity : performance.now();
       leftExpression = THREE.MathUtils.clamp(1.0 - raw.orientation.pitch / 75, 0.65, 1.3);
     }
     if (raw.type === "conducting_beat") {
-      autoMaestro = false;
-      autoBtn.setAttribute("aria-pressed", "false");
-      autoBtn.textContent = "자동 지휘 시연";
+      if (raw.board !== resolveActiveBoard()) return;
       triggerBeat({
+        source: `imu:${raw.board}`,
+        at: raw.timestamp_ms,
+        interval: raw.interval_ms,
         bpm: raw.bpm,
         dynamics: raw.dynamics,
         gain: raw.gain,
@@ -331,27 +451,39 @@ function connectMotionBridge() {
     }
     const packet = handleBridgeEvent(raw);
     if (!packet || packet.type !== "sensor") return;
-    hintNode.textContent = `${packet.board} 센서 지휘 연결됨 · 아래로 휘두르며 박자를 짚어 보세요.`;
+    pointer.reset();
+    const hint = packet.source === "demo" ? "센서 시뮬레이션 중 · T 키로 박자를 찍어 보세요."
+      : packet.mode_id === "shortcut" ? "단축키 모드에서는 지휘 박자를 인식하지 않습니다."
+      : packet.firmware_calibration === "calibrating" ? "자이로 보정 중입니다. 보드를 움직이지 마세요."
+      : packet.firmware_calibration === "error" ? "센서 오류가 발생했습니다. 보드 연결을 확인하세요."
+      : `${packet.board} 센서 연결됨 · 아래로 휘두르며 박자를 짚어 보세요.`;
+    if (hintNode.textContent !== hint) hintNode.textContent = hint;
     if (packet.orientation) {
       lastEuler = { ...packet.orientation };
       setEuler(packet.orientation, true);
+      if (raw.type === "snapshot" && Number.isFinite(raw.server_time_ms)) {
+        lastSensorAt -= Math.max(0, raw.server_time_ms - packet.received_at);
+      }
     }
     const gyro = packet.gyro_aligned || packet.gyro;
     if (gyro) setAngularVelocity(gyro.x, gyro.y, gyro.z);
   });
-  socket.addEventListener("close", () => setTimeout(connectMotionBridge, 1500));
+  socket.addEventListener("close", () => {
+    resetOrientation();
+    leftExpressionAt = -Infinity;
+    hintNode.textContent = defaultHint;
+    if (practice.source?.startsWith("imu:")) resetPractice();
+    setTimeout(connectMotionBridge, 1500);
+  });
   socket.addEventListener("error", () => socket.close());
 }
 connectMotionBridge();
 
 // Zero-hardware Mouse / Pointer Conducting (works immediately without any board!)
-let prevPtrY = null;
-let prevPtrX = null;
-let prevPtrAt = 0;
-let prevVelY = 0;
-let downArmed = false;
-let strokePeakSpeed = 0;
-let strokePeakVx = 0;
+for (const name of ["pointerleave", "pointercancel", "pointerup"]) {
+  canvas.addEventListener(name, () => pointer.reset());
+}
+window.addEventListener("blur", () => pointer.reset());
 
 canvas.addEventListener("pointerdown", async () => {
   if (!synth.enabled) {
@@ -362,7 +494,7 @@ canvas.addEventListener("pointerdown", async () => {
 });
 
 canvas.addEventListener("pointermove", (event) => {
-  if (sensorActive && performance.now() - lastSensorAt < 1500) return;
+  if (!event.isPrimary || (sensorActive && performance.now() - lastSensorAt < 2000)) return;
   if (autoMaestro) return;
 
   const nx = (event.clientX / window.innerWidth) * 2 - 1;
@@ -377,64 +509,39 @@ canvas.addEventListener("pointermove", (event) => {
   );
   targetQuaternion.copy(baseQuaternion).multiply(motion);
 
-  const now = performance.now();
-  if (prevPtrY !== null && now - prevPtrAt > 8) {
-    const dt = Math.min(0.08, (now - prevPtrAt) / 1000);
-    const vy = (ny - prevPtrY) / dt; // positive = moving downward on screen
-    const vx = (nx - prevPtrX) / dt; // negative = left, positive = right
-    const speed = Math.hypot(vx, vy) * 1.15;
-
-    if (!downArmed && vy > 1.25) {
-      downArmed = true;
-      strokePeakSpeed = speed;
-      strokePeakVx = vx;
-    }
-    if (downArmed) {
-      if (speed > strokePeakSpeed) strokePeakSpeed = speed;
-      if (Math.abs(vx) > Math.abs(strokePeakVx)) strokePeakVx = vx;
-    }
-    // Bottom turnaround (ictus): armed downward stroke reaches bottom reversal!
-    if (downArmed && vy <= 0.08) {
-      downArmed = false;
-      const [dyn, gain] = dynamicsFromEnergy(strokePeakSpeed);
-      const cue = strokePeakVx < -1.8 ? "strings" : strokePeakVx > 1.8 ? "brass" : "tutti";
-      triggerBeat({ dynamics: dyn, gain, cue });
-      strokePeakSpeed = 0;
-      strokePeakVx = 0;
-    }
-    prevVelY = vy;
+  const stroke = pointer.observe(nx, ny, event.timeStamp);
+  if (stroke) {
+    const [dyn, gain] = dynamicsFromEnergy(stroke.speed);
+    const cue = stroke.vx < -1.8 ? "strings" : stroke.vx > 1.8 ? "brass" : "tutti";
+    triggerBeat({ dynamics: dyn, gain, cue, at: event.timeStamp });
   }
-  prevPtrY = ny;
-  prevPtrX = nx;
-  prevPtrAt = now;
 });
 
 canvas.addEventListener("wheel", (event) => {
-  camera.position.z = THREE.MathUtils.clamp(camera.position.z + event.deltaY * 0.006, 7.2, 15);
+  zoomFactor = THREE.MathUtils.clamp(zoomFactor + event.deltaY * 0.0006, 0.65, 1.6);
+  fitStage();
 }, { passive: true });
 
-// Auto-Maestro 4/4 conducting pattern generator (Down - Left - Right - Up)
-let maestroPhase = 0;
-let prevMaestroBeat = 0;
-
+// Displayed meter groups pulses; existing playback material is unchanged.
 function updateAutoMaestro(dt, elapsed) {
   // Subtle musical phrasing: crescendo & gentle rubato
   const phraseWave = 0.5 + 0.5 * Math.sin(elapsed * 0.35);
   const targetBpm = (REPERTOIRE[synth.pieceKey]?.defaultBpm || 104) + Math.sin(elapsed * 0.22) * 6;
   const beatsPerSec = targetBpm / 60;
-  maestroPhase = (maestroPhase + dt * beatsPerSec) % 4;
+  const size = Number(meter.value);
+  maestroPhase = (maestroPhase + dt * beatsPerSec) % size;
 
   const currentBeat = Math.floor(maestroPhase) + 1;
   const sub = maestroPhase % 1; // 0..1 within current beat
 
-  // Classic 4/4 baton trajectory: 1(Down center), 2(Left), 3(Right), 4(Up)
-  const anchorsX = [0.0, -0.52, 0.56, 0.08];
-  const fromX = anchorsX[(currentBeat + 2) % 4];
+  const anchorsX = size === 3 ? [0, 0.55, -0.12] : size === 6
+    ? [0, -0.28, -0.48, 0.12, 0.53, 0.16] : [0.0, -0.52, 0.56, 0.08];
+  const fromX = anchorsX[(currentBeat + size - 2) % size];
   const toX = anchorsX[currentBeat - 1];
   const x = THREE.MathUtils.lerp(fromX, toX, Math.sin(sub * Math.PI * 0.5));
   // Vertical bounce dipping cleanly at sub = 0 (the ictus!) and arcing up mid-beat
   const bounce = Math.sin(sub * Math.PI) * (0.45 + phraseWave * 0.38);
-  const baseHeight = currentBeat === 1 ? -0.38 : currentBeat === 4 ? 0.22 : -0.15;
+  const baseHeight = currentBeat === 1 ? -0.38 : currentBeat === size ? 0.22 : -0.15;
   const y = baseHeight + bounce;
 
   const motion = new THREE.Quaternion().setFromEuler(
@@ -447,27 +554,32 @@ function updateAutoMaestro(dt, elapsed) {
     const energy = 1.4 + phraseWave * 4.1 + (currentBeat === 1 ? 0.6 : 0);
     const [dyn, gain] = dynamicsFromEnergy(energy);
     const cue = currentBeat === 2 ? "strings" : currentBeat === 3 ? "brass" : "tutti";
-    triggerBeat({ bpm: targetBpm, dynamics: dyn, gain, cue, beat: currentBeat });
+    triggerBeat({ source: "auto", bpm: targetBpm, dynamics: dyn, gain, cue, beat: currentBeat });
   }
 }
 
 // Main render loop
-const clock = new THREE.Clock();
+let lastFrame = performance.now();
+let elapsed = 0;
 const tipPosTemp = new THREE.Vector3();
 
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, clock.getDelta());
-  const elapsed = clock.elapsedTime;
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  elapsed += dt;
 
-  if (sensorActive && lastSensorAt && performance.now() - lastSensorAt > 2200) {
+  if (sensorActive && performance.now() - lastSensorAt >= 2000) {
     sensorActive = false;
+    hintNode.textContent = defaultHint;
   }
   if (autoMaestro) {
     updateAutoMaestro(dt, elapsed);
   }
 
-  baton.quaternion.slerp(targetQuaternion, 0.22);
+  if (!renderer) return;
+  baton.quaternion.slerp(targetQuaternion, 1 - Math.pow(0.78, dt * 60));
 
   // Update 3D glowing ribbon trail from baton tip world position
   tipOrb.getWorldPosition(tipPosTemp);
@@ -506,12 +618,16 @@ function animate() {
     document.documentElement.classList.add("webgl-ready");
   }
 }
+const layoutObserver = new ResizeObserver(fitStage);
+for (const node of document.querySelectorAll(".podium-panel, .motion-nav, #yawAssistHud")) {
+  layoutObserver.observe(node);
+}
+fitStage();
 animate();
 
 addEventListener("resize", () => {
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
-  camera.position.z = fittedDistance();
+  fitStage();
+  if (!renderer) return;
   renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
   renderer.setSize(innerWidth, innerHeight, false);
 });

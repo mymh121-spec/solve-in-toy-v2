@@ -40,6 +40,7 @@ class SensorPacket:
     calibrated_on_board: bool = False
     board_stationary: bool = False
     extra: Mapping[str, Any] = field(default_factory=dict)
+    numbered: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {

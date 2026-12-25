@@ -68,6 +68,7 @@ button:disabled { opacity: .45; cursor: wait; }
 .metric span { display: block; color: var(--muted); font-size: .68rem; margin-bottom: 5px; }
 .metric b { font: 650 1rem ui-monospace, SFMono-Regular, monospace; }
 .card-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-top: 1px solid var(--line); }
+.conducting-stats { padding: 0 20px 14px; font-size: .8rem; font-variant-numeric: tabular-nums; color: var(--cyan); }
 .source { color: var(--muted); font: .7rem ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-actions button { background: transparent; border: 1px solid var(--line); color: var(--text); padding: 8px 11px; }
 .chart-panel { margin-top: 18px; padding: 20px; }
@@ -96,6 +97,7 @@ footer { color: var(--muted); font: .7rem ui-monospace, monospace; padding: 18px
 .yaw-metric[data-level="fair"] span { color: #ffb85c; }
 .yaw-metric[data-level="recenter"] { border-color: rgba(255,112,135,.75); background: rgba(255,112,135,.1); }
 .yaw-metric[data-level="recenter"] span { color: var(--red); }
+.lab-link { display: block; padding: 10px 14px; margin-bottom: 8px; background: #123940; color: #88ffe9; border-radius: 10px; text-decoration: none; font-weight: 700; font-size: .85rem; }
 
 .connection-chip.reconnecting { color: #ffb85c; border-color: rgba(255,184,92,.4); background: rgba(255,184,92,.1); }
 .shortcut-sub { display: block; color: var(--muted); font-size: .82rem; margin-top: 4px; }

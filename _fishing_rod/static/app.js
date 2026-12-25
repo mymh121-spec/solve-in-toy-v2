@@ -1,3 +1,4 @@
+import { createDrill, damp } from "/static/drills.js";
 import * as THREE from "/static/vendor/v01851/three.module.min.js";
 import { handleBridgeEvent, onActiveHandPacket, onYawRecenter } from "/static/mode-overlay.js";
 
@@ -100,11 +101,13 @@ let lastEuler = { roll: 0, pitch: 0, yaw: 0 };
 onYawRecenter(() => { if (sensorActive) { lastEuler = { ...lastEuler, yaw: 0 }; setEuler(lastEuler, true); } });
 onActiveHandPacket(packet => { if (packet?.orientation) { lastEuler = { ...packet.orientation }; setEuler(packet.orientation, true); } });
 
+const drill = createDrill("reel", canvas);
 function connectMotionBridge() {
   const protocol = location.protocol === "https:" ? "wss" : "ws"; const socket = new WebSocket(`${protocol}://${location.host}/ws`);
   socket.addEventListener("message", event => {
     const packet = handleBridgeEvent(JSON.parse(event.data));
     if (!packet || packet.type !== "sensor") return;
+    drill.input(packet);
     if (packet.orientation) { lastEuler = { ...packet.orientation }; setEuler(packet.orientation, true); }
     const gyro = packet.gyro_aligned || packet.gyro; if (gyro) setAngularVelocity(gyro.x, gyro.y, gyro.z);
   });
@@ -119,15 +122,21 @@ canvas.addEventListener("pointermove", event => {
   previousX = event.clientX; previousY = event.clientY;
   targetQuaternion.premultiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(dy, dx, 0, "YXZ"))); sensorActive = true; lastSensorAt = 0;
 });
+canvas.addEventListener("pointercancel", () => { dragging = false; });
 canvas.addEventListener("pointerup", () => dragging = false); canvas.addEventListener("dblclick", resetOrientation);
 canvas.addEventListener("wheel", event => { camera.position.z = THREE.MathUtils.clamp(camera.position.z + event.deltaY * 0.006, 8, 18); }, { passive: true });
 
-const clock = new THREE.Clock();
+const startTime = performance.now();
+let lastFrame = startTime;
 function animate() {
-  requestAnimationFrame(animate); const time = clock.getElapsedTime();
+  const now = performance.now();
+  const dt = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  drill.update(now, dt);
+  requestAnimationFrame(animate); const time = (performance.now() - startTime) / 1000;
   if (lastSensorAt && performance.now() - lastSensorAt > 1800) resetOrientation();
-  rod.quaternion.slerp(targetQuaternion, 0.1 + angularEnergy * 0.11); rod.position.y = THREE.MathUtils.lerp(rod.position.y, -1.0, 0.08);
-  rim.intensity = 3.8 + Math.sin(time * 0.65) * 0.25 + angularEnergy * 2; angularEnergy *= 0.94;
+  rod.quaternion.slerp(targetQuaternion, damp(0.1 + angularEnergy * 0.11, dt)); rod.position.y = THREE.MathUtils.lerp(rod.position.y, -1.0, damp(0.08, dt));
+  rim.intensity = 3.8 + Math.sin(time * 0.65) * 0.25 + angularEnergy * 2; angularEnergy *= 0.94 ** (60 * dt);
   renderer.render(scene, camera); if (!document.documentElement.classList.contains("webgl-ready")) document.documentElement.classList.add("webgl-ready");
 }
 animate();
