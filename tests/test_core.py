@@ -460,7 +460,6 @@ def test_nu40_button_recenter_event_and_web_api():
 # ---- Remaining gaps: shared vendor, shortcut mode, Easter egg, auto-reconnect, live filter ----
 
 import threading  # noqa: E402
-import time as _time  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 from serial import SerialException  # noqa: E402
@@ -547,16 +546,23 @@ def test_live_filter_switch_and_shortcut_config_api():
     assert client.post("/api/shortcut", json={"os_keys_enabled": "yes"}).status_code == 422
 
 
+def test_reconnect_delay_is_capped():
+    from solve_toy.serial_manager import reconnect_delay
+
+    assert [reconnect_delay(i) for i in (1, 2, 7, 100)] == pytest.approx([0.9, 1.2, 2.5, 2.5])
+
+
 def test_serial_manager_auto_reconnects_after_mid_session_drop(monkeypatch):
     hub = SensorHub()
-    manager = SerialManager(hub)
+    retries = []
+    manager = SerialManager(hub, retry_delay=lambda attempt: retries.append(attempt) or 0.0)
     monkeypatch.setattr(
         "solve_toy.serial_manager.list_ports.comports",
         lambda: [SimpleNamespace(device="COM9")],
     )
 
     attempts = {"count": 0}
-    reconnected_packet_delivered = threading.Event()
+    closed = threading.Event()
 
     class FakeSerial:
         def __init__(self, port, baudrate, timeout=0.25):
@@ -578,28 +584,39 @@ def test_serial_manager_auto_reconnects_after_mid_session_drop(monkeypatch):
                 return f'{{"board":"LEFT","seq":{seq},"accel":{{"x":0,"y":0,"z":9.8}},"gyro":{{"x":0,"y":0,"z":0}}}}\n'.encode()
             if self._attempt == 1:
                 raise SerialException("USB cable wiggled")
-            reconnected_packet_delivered.set()
-            _time.sleep(0.05)
+            closed.wait(timeout=1)
             return b""
 
         def close(self):
             self.is_open = False
+            if self._attempt == 3:
+                closed.set()
 
     monkeypatch.setattr("solve_toy.serial_manager.serial.Serial", FakeSerial)
 
     async def run():
         loop = asyncio.get_running_loop()
+        delivered = asyncio.Event()
+        publish = hub.publish
+
+        async def observed_publish(packet, source):
+            await publish(packet, source)
+            if hub.stats["LEFT"].received == 2:
+                delivered.set()
+
+        monkeypatch.setattr(hub, "publish", observed_publish)
         manager.connect("COM9", 115200, loop)
-        for _ in range(40):
-            await asyncio.sleep(0.05)
-            if reconnected_packet_delivered.is_set() and hub.stats["LEFT"].received >= 2:
-                break
-        snap = manager.snapshot()["COM9"]
-        manager.disconnect("COM9")
-        return snap
+        try:
+            await asyncio.wait_for(delivered.wait(), timeout=5)
+            return manager.snapshot()["COM9"]
+        finally:
+            manager.disconnect("COM9")
 
     snap = asyncio.run(run())
-    assert attempts["count"] >= 3
+    assert attempts["count"] == 3
+    assert retries == [1, 2]
+    assert closed.is_set()
+    assert snap["retries"] == 0
     assert snap["status"] == "connected"
     assert hub.stats["LEFT"].received >= 2
 

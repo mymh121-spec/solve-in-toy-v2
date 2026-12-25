@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import serial
@@ -18,11 +19,16 @@ ACTIVE_STATES = {"connecting", "connected", "reconnecting"}
 EVENT_TYPES = {"calibration", "recenter", "status", "error", "event"}
 
 
+def reconnect_delay(retries: int) -> float:
+    return min(2.5, 0.6 + retries * 0.3)
+
+
 class SerialManager:
     """Manage ports explicitly selected from the dashboard, auto-recovering mid-session drops."""
 
-    def __init__(self, hub: SensorHub) -> None:
+    def __init__(self, hub: SensorHub, *, retry_delay: Callable[[int], float] = reconnect_delay) -> None:
         self._hub = hub
+        self._retry_delay = retry_delay
         self._lock = threading.Lock()
         self._connections: dict[str, dict[str, Any]] = {}
 
@@ -220,7 +226,13 @@ class SerialManager:
                             item["error"] = str(exc)
                             item["retries"] = retries
                     print(f"[serial] {port} 연결 끊김 · 재연결 대기 ({retries}회): {exc}")
-                    stop_event.wait(min(2.5, 0.6 + retries * 0.3))
+                    if device and device.is_open:
+                        try:
+                            device.close()
+                        except SerialException:
+                            pass
+                        device = None
+                    stop_event.wait(self._retry_delay(retries))
                 finally:
                     if device and device.is_open:
                         try:
